@@ -7,6 +7,22 @@ import (
 	"time"
 )
 
+func TestAPRSSubscriptionsRestart(t *testing.T) {
+	g := fixture(t)
+	g.command(1000001, "APRS ON")
+	g.command(1000001, "SUB BLN0TEST")
+	g.command(1000002, "APRS ON")
+	g.command(1000002, "APRS OFF")
+	h, err := openGateway(g.c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.db.Close()
+	if !h.subscribed[1000001]["SELF"] || !h.subscribed[1000001]["BLN0TEST"] || h.subscribed[1000002]["SELF"] || h.aprsOnline || h.verified {
+		t.Fatal("bad restored state")
+	}
+}
+
 func TestRecoverAfterHostRestart(t *testing.T) {
 	g := fixture(t)
 	const id = 1000001
@@ -21,6 +37,16 @@ func TestRecoverAfterHostRestart(t *testing.T) {
 		t.Fatal("no initial TMS verification")
 	}
 	g.release(old)
+	// A disconnected host must not lose queued mail across an actual DB close.
+	if _, err := g.insert(2, id, "offline", "queued", "api"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.insert(2, id, "unknown outcome", "air_ack", "api"); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.db.Close(); err != nil {
+		t.Fatal(err)
+	}
 	other, err := openGateway(g.c)
 	if err != nil {
 		t.Fatal(err)
@@ -55,9 +81,26 @@ func TestRecoverAfterHostRestart(t *testing.T) {
 	if p.ready || !p.recovering {
 		t.Fatal("radio ACK is not sufficient")
 	}
+	other.dispatch(p, time.Now())
+	if count(other, "status='queued'") != 1 || count(other, "status='uncertain'") != 1 || p.pending != nil {
+		t.Fatal("mail sent before application verification or replayed after an ambiguous ACK")
+	}
 	other.handle(service)
 	if !p.ready || p.recovering || count(other, "origin='welcome'") != 0 {
 		t.Fatal("recovery")
+	}
+	mail := receive(func() { other.dispatch(p, time.Now().Add(4*time.Second)) })
+	dst, port, body := decodeIP(mail.data, serverIP)
+	src, seq, text := decodeText(body)
+	if mail.op != tx || mail.sid != p.sid || dst != ip || port != tmsPort || src != 2 || text != "offline" {
+		t.Fatal("lost offline mail")
+	}
+	other.handle(frame{op: status, id: id, sid: p.sid, ip: ip, req: mail.req, flags: 2})
+	receipt := frame{op: rx, id: id, sid: p.sid, ip: ip, data: packet(ip, serverIP, tmsPort, 21, []byte{0, 3, 191, 0, seq})}
+	other.handle(receipt)
+	other.handle(receipt)
+	if count(other, "status='delivered'") != 1 || count(other, "status='uncertain'") != 1 || count(other, "status='queued'") != 0 {
+		t.Fatal("incorrect receipt after restart")
 	}
 	// Advance to the final minute. A radio ACK without the matching
 	// service response must not extend the prior deadline.
@@ -93,7 +136,7 @@ func TestRejectStaleLeases(t *testing.T) {
 	}{
 		{"N0AAA", 0xd0f42411, -1}, {"N0AAA", 0xd0f42411, 3700000}, {"OTHER", 0xd0f42411, 60000}, {"N0AAA", 0xd0f42412, 60000},
 	} {
-		if _, e := g.db.Exec("INSERT INTO registrations VALUES(?,?,?,?,?)", g.c.Node, 1000001, tc.name, tc.ip, time.Now().UnixMilli()+tc.ms); e != nil {
+		if _, e := g.db.Exec("INSERT INTO registrations(node,id,callsign,ip,expires_ms) VALUES(?,?,?,?,?)", g.c.Node, 1000001, tc.name, tc.ip, time.Now().UnixMilli()+tc.ms); e != nil {
 			t.Fatal(e)
 		}
 		g.recoverSessions()

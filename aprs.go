@@ -3,6 +3,7 @@ package main
 
 import (
 	"bufio"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -41,25 +42,41 @@ func (g *gateway) allowedGroup(s string) bool {
 	}
 	return false
 }
+func (g *gateway) checkAddresses(groups []string) error {
+	seen := map[string]bool{}
+	for id := range g.calls {
+		a := g.address(id)
+		if seen[a] {
+			return errors.New("assign distinct APRS SSIDs for identical callsigns")
+		}
+		seen[a] = true
+	}
+	for _, s := range groups {
+		if !groupName.MatchString(s) || seen[s] || s == "SELF" {
+			return errors.New("invalid or duplicate APRS group")
+		}
+		seen[s] = true
+	}
+	return nil
+}
 func (g *gateway) loadAPRS() error {
 	c := g.c.APRS
 	if c.Enable {
-		if g.calls[c.LoginID] == "" || c.Server == "" || len(c.Groups) > 16 {
+		if len(g.calls[c.LoginID]) < 3 || c.Server == "" || len(c.Groups) > 16 {
 			return errors.New("invalid APRS configuration")
 		}
-		seen := map[string]bool{}
-		for id := range g.calls {
-			a := g.address(id)
-			if seen[a] {
-				return errors.New("assign distinct APRS SSIDs for identical callsigns")
-			}
-			seen[a] = true
+		if _, _, err := net.SplitHostPort(c.Server); err != nil {
+			return errors.New("invalid APRS server address")
 		}
-		for _, s := range c.Groups {
-			if !groupName.MatchString(s) || seen[s] {
-				return errors.New("invalid or duplicate APRS group")
-			}
-			seen[s] = true
+	}
+	if c.Enable || len(g.slots) > 0 {
+		if err := g.checkAddresses(c.Groups); err != nil {
+			return err
+		}
+	}
+	if len(g.slots) > 0 {
+		if err := g.reconcile(); err != nil {
+			return err
 		}
 	}
 	for id := range g.calls {
@@ -94,6 +111,26 @@ func (g *gateway) aprsState(id uint32) string {
 		return "OFF"
 	}
 	return g.address(id)
+}
+func (g *gateway) aprsMode() string {
+	switch {
+	case !g.c.APRS.Enable:
+		return "DISABLED"
+	case !g.aprsOnline:
+		return "OFFLINE"
+	case g.canTransmitAPRS():
+		return "RX/TX"
+	default:
+		return "RX ONLY"
+	}
+}
+
+func (g *gateway) aprsStatus(id uint32) string {
+	personal := "OFF"
+	if g.subscribed[id]["SELF"] {
+		personal = "ON"
+	}
+	return fmt.Sprintf("APRS %s %s PERSONAL %s", g.address(id), g.aprsMode(), personal)
 }
 func aprsText(s string) bool {
 	if len(s) < 1 || len(s) > 67 || strings.ContainsAny(s, "|~{") {
@@ -131,12 +168,18 @@ func (g *gateway) aprsCommand(id uint32, s string, fields []string) string {
 		return "APRS DISABLED"
 	}
 	op := strings.ToUpper(fields[0])
+	if op == "APRS" && (len(fields) == 1 || len(fields) == 2 && strings.EqualFold(fields[1], "STATUS")) {
+		return g.aprsStatus(id)
+	}
 	if op == "LIST" {
 		var groups []string
 		for k := range g.subscribed[id] {
 			groups = append(groups, k)
 		}
 		sort.Strings(groups)
+		if len(groups) == 0 {
+			return g.address(id) + " NO SUBSCRIPTIONS"
+		}
 		return g.address(id) + " SUB " + strings.Join(groups, " ")
 	}
 	if len(fields) < 2 {
@@ -150,12 +193,15 @@ func (g *gateway) aprsCommand(id uint32, s string, fields []string) string {
 		return g.setSub(id, dst, op == "SUB")
 	}
 	if len(fields) == 2 && (dst == "ON" || dst == "OFF") {
-		return g.setSub(id, "SELF", dst == "ON")
+		if g.setSub(id, "SELF", dst == "ON") == "DB ERROR" {
+			return "DB ERROR"
+		}
+		return g.aprsStatus(id)
 	}
-	if len(fields) < 3 || !destination.MatchString(dst) {
+	if len(fields) < 3 || !destination.MatchString(dst) || dst == g.address(id) {
 		return "INVALID DESTINATION"
 	}
-	if !g.c.APRS.Transmit || !g.verified {
+	if !g.canTransmitAPRS() {
 		return "APRS TX DISABLED OR OFFLINE"
 	}
 	if !g.subscribed[id]["SELF"] {
@@ -213,7 +259,17 @@ func (g *gateway) inbound(line string) {
 				e := g.db.QueryRow("SELECT a.mid FROM aprs_ids a JOIN messages m ON m.id=a.mid AND m.node=a.node WHERE a.node=? AND a.src=? AND a.dst=? AND a.num=? AND m.status='aprs_pending' ORDER BY a.mid DESC LIMIT 1", g.c.Node, dst, src, a[2]).Scan(&mid)
 				if e == nil {
 					g.mark(mid, id, "aprs_"+a[1])
-					g.insert(2, id, "APRS "+src+" "+text, "queued", "aprs-status")
+					// A fast final reply can arrive before the first RF slot.
+					// Only retire the unsent progress notice after saving the
+					// final receipt. Leave pending transmissions untouched.
+					if _, err := g.insert(2, id, "APRS "+src+" "+text, "queued", "aprs-status"); err == nil {
+						_, err = g.db.Exec(`UPDATE messages SET status='superseded'
+ WHERE node=? AND source=2 AND destination=? AND origin='service'
+ AND id>? AND status='queued' AND text=?`, g.c.Node, id, mid, "APRS QUEUED "+a[2])
+						if err != nil {
+							log.Print("cannot retire APRS progress notice")
+						}
+					}
 				}
 				continue
 			}
@@ -225,8 +281,17 @@ func (g *gateway) inbound(line string) {
 		}
 		key := fmt.Sprintf("is/%d/%s/%s/%s/%s", id, src, dst, num, text)
 		var one int
-		if g.db.QueryRow("SELECT 1 FROM seen WHERE node=? AND stamp=? AND created>?", g.c.Node, key, time.Now().Unix()-1800).Scan(&one) != nil {
-			label := "APRS " + src
+		err := g.db.QueryRow("SELECT 1 FROM seen WHERE node=? AND stamp=? AND created>?", g.c.Node, key, time.Now().Unix()-1800).Scan(&one)
+		if err != nil && err != sql.ErrNoRows {
+			continue
+		}
+		if err == sql.ErrNoRows {
+			// Bound the radio backlog per subscriber on the public feed.
+			var pending int
+			if g.db.QueryRow("SELECT count(*) FROM messages WHERE node=? AND destination=? AND origin='aprs-in' AND status IN ('queued','sending','air_ack')", g.c.Node, id).Scan(&pending) != nil || pending >= 10 {
+				continue
+			}
+			label := "FROM " + src + " APRS"
 			if !direct {
 				label += " " + dst
 			}
@@ -235,7 +300,7 @@ func (g *gateway) inbound(line string) {
 			}
 			g.db.Exec("INSERT OR REPLACE INTO seen VALUES(?,?,?)", g.c.Node, key, time.Now().Unix())
 		}
-		if direct && numbered && g.verified && g.c.APRS.Transmit {
+		if direct && numbered && g.canTransmitAPRS() {
 			select {
 			case g.aprsOut <- aprsLine(own, src, "ack"+num):
 			default:
@@ -251,21 +316,18 @@ func (g *gateway) aprsLoop() {
 }
 func (g *gateway) aprsSession() {
 	a := g.c.APRS
-	c, e := net.DialTimeout("tcp", a.Server, 8*time.Second)
-	if e != nil {
-		return
-	}
-	defer c.Close()
 	pass := "-1"
 	if a.Transmit {
 		pass = os.Getenv("APRS_IS_PASSCODE")
-		if pass == "" || strings.ContainsAny(pass, " \t\r\n") {
+		if pass == "" || pass == "-1" || strings.ContainsAny(pass, " \t\r\n") {
+			log.Print("APRS-IS missing or invalid TX credential")
 			return
 		}
 	}
 	g.Lock()
 	login := g.address(a.LoginID)
-	if g.calls[a.LoginID] == "" {
+	call := g.calls[a.LoginID]
+	if call == "" {
 		g.Unlock()
 		return
 	}
@@ -274,28 +336,75 @@ func (g *gateway) aprsSession() {
 		groups = append(groups, g.address(id))
 	}
 	g.Unlock()
+	// The Pi-Star launcher binds the supplied credential to its original
+	// callsign and endpoint. Never send it to a different configured host.
+	if a.Transmit && !aprsCredentialMatches(call, a.Server) {
+		log.Print("APRS-IS credential does not match callsign or server")
+		return
+	}
+	sort.Strings(groups)
+	c, e := net.DialTimeout("tcp", a.Server, 8*time.Second)
+	if e != nil {
+		log.Print("APRS-IS connection failed")
+		return
+	}
+	defer c.Close()
+	s := bufio.NewScanner(c)
+	s.Buffer(make([]byte, 1024), 1024)
+	c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if !s.Scan() || !strings.HasPrefix(s.Text(), "#") {
+		return
+	}
 	c.SetWriteDeadline(time.Now().Add(4 * time.Second))
 	if _, e = fmt.Fprintf(c, "user %s pass %s vers P25DataGateway 0.1 filter g/%s\r\n", login, pass, strings.Join(groups, "/")); e != nil {
 		return
 	}
+	// Only a response for this exact login enables the receive path.
+	// A read-only session is online even though it is unverified.
+	c.SetReadDeadline(time.Now().Add(12 * time.Second))
+	verified, accepted := false, false
+	for s.Scan() {
+		line := s.Text()
+		if !strings.HasPrefix(line, "# logresp ") {
+			continue
+		}
+		verified, accepted = parseLoginResponse(line, login)
+		break
+	}
+	if !accepted {
+		log.Print("APRS-IS login not acknowledged")
+		return
+	}
+	g.Lock()
+	if g.calls[a.LoginID] != call {
+		g.Unlock()
+		return
+	}
+	g.aprsOnline = true
+	g.verified = a.Transmit && verified
+	log.Printf("APRS-IS connected mode=%s", g.aprsMode())
+	g.Unlock()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s := bufio.NewScanner(c)
-		s.Buffer(make([]byte, 1024), 1024)
 		for {
 			c.SetReadDeadline(time.Now().Add(120 * time.Second))
 			if !s.Scan() {
 				return
 			}
 			l := s.Text()
-			g.Lock()
 			if strings.HasPrefix(l, "# logresp ") {
-				g.verified = a.Transmit && strings.HasPrefix(l, "# logresp "+login+" verified,")
-				log.Printf("APRS-IS verified=%v", g.verified)
-			} else if !strings.HasPrefix(l, "#") {
-				g.inbound(l)
+				return
 			}
+			if strings.HasPrefix(l, "#") {
+				continue
+			}
+			g.Lock()
+			if g.calls[a.LoginID] != call {
+				g.Unlock()
+				return
+			}
+			g.inbound(l)
 			g.Unlock()
 		}
 	}()
@@ -303,6 +412,7 @@ func (g *gateway) aprsSession() {
 		c.Close()
 		<-done
 		g.Lock()
+		g.aprsOnline = false
 		g.verified = false
 		for len(g.aprsOut) > 0 {
 			<-g.aprsOut
@@ -314,10 +424,37 @@ func (g *gateway) aprsSession() {
 		case <-done:
 			return
 		case line := <-g.aprsOut:
+			g.Lock()
+			allowed := g.canTransmitAPRS() && g.calls[a.LoginID] == call
+			g.Unlock()
+			if !allowed {
+				return
+			}
 			c.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if _, e = c.Write([]byte(line)); e != nil {
 				return
 			}
 		}
+	}
+}
+
+func aprsCredentialMatches(call, server string) bool {
+	boundCall := os.Getenv("P25_APRS_CALL")
+	boundServer := os.Getenv("P25_APRS_SERVER")
+	return boundCall == "" && boundServer == "" || boundCall == call && boundServer == server
+}
+
+func parseLoginResponse(line, login string) (verified, accepted bool) {
+	f := strings.Fields(line)
+	if len(f) < 4 || f[0] != "#" || f[1] != "logresp" || !strings.EqualFold(f[2], login) {
+		return false, false
+	}
+	switch strings.TrimSuffix(f[3], ",") {
+	case "verified":
+		return true, true
+	case "unverified":
+		return false, true
+	default:
+		return false, false
 	}
 }

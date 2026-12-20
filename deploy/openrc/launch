@@ -1,0 +1,31 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -eu
+umask 077
+# Read the token only after supervise-daemon has dropped privileges.
+if [ "$(id -u)" = 0 ]; then
+    echo "Refusing to run the gateway as root" >&2
+    exit 1
+fi
+P25_API_TOKEN=$(cat ./api-token)
+export P25_API_TOKEN
+# Optional Pi-Star integration. Read just the APRS-IS credential, never
+# the unrelated MQTT Password. Pin it to the same identity and endpoint.
+if [ -n "${P25_APRS_INI:-}" ]; then
+    unset APRS_IS_PASSCODE
+    ini_value() {
+        awk -F= -v section="[$1]" -v key="$2" '
+            { sub(/\r$/, "") }
+            /^\[/ { current=$0 }
+            current==section && $1==key { print $2; exit }
+        ' "$P25_APRS_INI"
+    }
+    P25_APRS_CALL=$(ini_value General Callsign) || P25_APRS_CALL=''
+    host=$(ini_value APRS-IS Server) || host=''
+    port=$(ini_value APRS-IS Port) || port=''
+    P25_APRS_SERVER=$host:$port
+    APRS_IS_PASSCODE=$(ini_value APRS-IS Password) || APRS_IS_PASSCODE=''
+    case "$APRS_IS_PASSCODE" in ''|*[!0-9]*) APRS_IS_PASSCODE='' ;; esac
+    export P25_APRS_CALL P25_APRS_SERVER APRS_IS_PASSCODE
+fi
+exec /usr/local/bin/P25DataGateway -config ./gateway.json

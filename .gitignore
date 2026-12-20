@@ -6,3 +6,8 @@ DMRIds.dat
 /p25datagateway
 /bin/
 .env
+api-token
+web-access
+web-tls.*
+radios.conf
+*.log

@@ -28,7 +28,9 @@ const (
 	snapshot
 	restore
 	finish
+	ipPool
 )
+const rfAlias byte = 4
 const serverIP = 0x0a000002
 const arsPort = 4005
 const tmsPort = 4007

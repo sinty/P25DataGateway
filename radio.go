@@ -10,22 +10,25 @@ import (
 )
 
 type job struct {
-	kind string
-	data []byte
-	due  time.Time
-	req  uint32
-	mid  int64
-	seq  byte
+	kind       string
+	data       []byte
+	due        time.Time
+	req        uint32
+	mid        int64
+	seq        byte
+	arsRetried bool
 }
 type radio struct {
 	id, sid, ip                  uint32
 	ars, ready                   bool
 	recovering, resumed          bool
+	alias                        bool
 	refreshing                   bool
 	probes                       int
 	probeUntil, checkAt, expires time.Time
 	jobs                         []job
 	pending, waiting             *job
+	location                     *locationQuery
 }
 
 func (g *gateway) serve(c net.Conn) {
@@ -49,6 +52,7 @@ func (g *gateway) serve(c net.Conn) {
 			g.release(p)
 		}
 		g.connected = false
+		g.pool = nil
 		g.host = nil
 		g.event("link", 0, 0, "down")
 	}()
@@ -100,13 +104,12 @@ func (g *gateway) forget(id uint32) {
 	}
 }
 
-// Persist only the known Motorola auto-address profile after a TMS service
-// response, never from an arbitrary incoming IP datagram or a radio ACK.
+// Only verified TMS sessions matching the current host policy are restorable.
 func (g *gateway) remember(p *radio) {
-	if !p.ready || !p.ars || p.recovering || p.ip != 0xd0000001|p.id<<4 || g.calls[p.id] == "" {
+	if !p.ready || !p.ars || p.recovering || !g.validLease(p.id, p.ip, p.alias) || g.calls[p.id] == "" {
 		return
 	}
-	_, err := g.db.Exec("INSERT OR REPLACE INTO registrations VALUES(?,?,?,?,?)", g.c.Node, p.id, g.calls[p.id], p.ip, p.expires.UnixMilli())
+	_, err := g.db.Exec("INSERT OR REPLACE INTO registrations(node,id,callsign,ip,expires_ms,alias) VALUES(?,?,?,?,?,?)", g.c.Node, p.id, g.calls[p.id], p.ip, p.expires.UnixMilli(), p.alias)
 	if err != nil {
 		log.Printf("cannot persist registration radio=%d: %v", p.id, err)
 	}
@@ -120,15 +123,20 @@ func (g *gateway) recoverSessions() {
 		var ip uint32
 		var until int64
 		var name string
-		if err := g.db.QueryRow("SELECT callsign,ip,expires_ms FROM registrations WHERE node=? AND id=?", g.c.Node, id).Scan(&name, &ip, &until); err != nil {
+		var alias bool
+		if err := g.db.QueryRow("SELECT callsign,ip,expires_ms,alias FROM registrations WHERE node=? AND id=?", g.c.Node, id).Scan(&name, &ip, &until, &alias); err != nil {
 			continue
 		}
 		ms := time.Until(time.UnixMilli(until)).Milliseconds()
-		if name != call || ip != 0xd0000001|id<<4 || ms <= 0 || ms > 3600000 {
+		if name != call || !g.validLease(id, ip, alias) || ms <= 0 || ms > 3600000 {
 			g.forget(id)
 			continue
 		}
-		if g.send(frame{op: restore, id: id, ip: ip, req: uint32(ms)}) {
+		var flags byte
+		if alias {
+			flags = rfAlias
+		}
+		if g.send(frame{op: restore, id: id, ip: ip, req: uint32(ms), flags: flags}) {
 			g.event("radio", id, 0, "restore_requested")
 		}
 	}
@@ -142,6 +150,23 @@ func (g *gateway) finishPending(p *radio) {
 }
 
 func (g *gateway) handle(f frame) {
+	if f.op == ipPool {
+		p := parsePool(f)
+		if p == nil || !g.slots.matches(p) || g.pool != nil || len(g.peers) != 0 || g.connected {
+			if g.host != nil {
+				g.host.Close()
+			}
+			return
+		}
+		g.pool = p
+		return
+	}
+	if len(g.slots) > 0 && g.pool == nil {
+		if g.host != nil {
+			g.host.Close()
+		}
+		return
+	}
 	if f.op == snapshot {
 		if g.connected {
 			return
@@ -180,11 +205,16 @@ func (g *gateway) handle(f frame) {
 		return
 	}
 	p := g.peers[f.id]
-	if f.op == up && f.sid != 0 && f.ip != 0 && f.ip != serverIP && f.req > 0 && f.req <= 3600000 && (f.flags <= 1 || f.flags == 3) {
+	state := f.flags &^ rfAlias
+	alias := f.flags&rfAlias != 0
+	if f.op == up && f.sid != 0 && f.ip != 0 && f.ip != serverIP && f.req > 0 && f.req <= 3600000 && (state <= 1 || state == 3) {
+		if (g.pool != nil || alias || state == 3) && !g.validLease(f.id, f.ip, alias) {
+			return
+		}
 		if p != nil {
 			g.release(p)
 		}
-		p = &radio{id: f.id, sid: f.sid, ip: f.ip, ars: f.flags == 1, recovering: f.flags == 3, resumed: f.flags != 0, expires: now.Add(time.Duration(f.req) * time.Millisecond)}
+		p = &radio{id: f.id, sid: f.sid, ip: f.ip, alias: alias, ars: state == 1, recovering: state == 3, resumed: state != 0, expires: now.Add(time.Duration(f.req) * time.Millisecond)}
 		g.peers[f.id] = p
 		if p.recovering {
 			g.event("radio", p.id, 0, "checking")
@@ -207,8 +237,13 @@ func (g *gateway) handle(f frame) {
 		g.release(p)
 		return
 	}
-	if f.op == ipChanged && f.ip == (0xd0000001|f.id<<4) {
+	if f.op == ipChanged {
+		if state != 0 || !g.validLease(f.id, f.ip, alias) {
+			return
+		}
+		p.location = nil
 		p.ip = f.ip
+		p.alias = alias
 		return
 	}
 	if f.ip != p.ip {
@@ -223,6 +258,21 @@ func (g *gateway) handle(f frame) {
 			return
 		}
 		p.pending = nil
+		if j.kind == "location" {
+			if q := p.location; q != nil && q.State == "sent" {
+				switch f.flags {
+				case 2:
+					q.State = "air_ack"
+				case 4:
+					q.State = "queued"
+					p.checkAt = now.Add(time.Second)
+				case 6: // A late correlated report may still arrive.
+				default:
+					q.State = "rejected"
+				}
+			}
+			return
+		}
 		switch f.flags {
 		case 2:
 			switch j.kind {
@@ -247,6 +297,24 @@ func (g *gateway) handle(f frame) {
 				j.due = now.Add(time.Second)
 				p.jobs = append([]job{*j}, p.jobs...)
 			}
+		case 6: // The host timed out waiting for the radio ACK.
+			if j.kind != "ars" {
+				g.mark(j.mid, p.id, "failed")
+				return
+			}
+			// A new ARS request already queued its own response. Do not
+			// repeat the old one or treat a timeout as a registration.
+			if len(p.jobs) != 0 {
+				return
+			}
+			if j.arsRetried {
+				g.event("radio", p.id, 0, "ars_timeout")
+				return
+			}
+			j.arsRetried = true
+			j.due = now.Add(1100 * time.Millisecond)
+			p.jobs = append(p.jobs, *j)
+			g.event("radio", p.id, 0, "ars_retry")
 		default:
 			g.mark(j.mid, p.id, "failed")
 		}
@@ -256,7 +324,12 @@ func (g *gateway) handle(f frame) {
 		return
 	}
 	dst, port, b := decodeIP(f.data, p.ip)
+	if port == locationPort && dst == serverIP {
+		g.locationReport(p, b, now)
+		return
+	}
 	if !p.recovering && port == arsPort && dst == serverIP && validARS(b, p.id) {
+		p.location = nil
 		g.forget(p.id)
 		p.probes = 0
 		if p.waiting != nil {
@@ -368,7 +441,7 @@ func (g *gateway) command(id uint32, s string) bool {
 	var answer string
 	switch strings.ToUpper(parts[0]) {
 	case "HELP":
-		answer = "ID STATUS ECHO <text> APRS ON|OFF APRS <call> <text> SUB <group> UNSUB <group> LIST"
+		answer = "ID STATUS ECHO <text> APRS STATUS|ON|OFF APRS <call> <text> SUB <group> UNSUB <group> LIST"
 	case "STATUS", "ID":
 		answer = fmt.Sprintf("%d %s TMS OK APRS %s", id, g.calls[id], g.aprsState(id))
 	case "ECHO":
@@ -377,7 +450,12 @@ func (g *gateway) command(id uint32, s string) bool {
 		}
 		answer = strings.TrimSpace(first[len(parts[0]):])
 	case "APRS", "SUB", "UNSUB", "LIST":
-		answer = g.aprsCommand(id, first, parts)
+		// APX Rply can include the original message. Never publish a quote.
+		if strings.ContainsAny(strings.TrimSpace(s), "\r\n") {
+			answer = "APRS USE COMPOSE - ONE LINE ONLY"
+		} else {
+			answer = g.aprsCommand(id, first, parts)
+		}
 	default:
 		return false
 	}
@@ -387,6 +465,7 @@ func (g *gateway) command(id uint32, s string) bool {
 	return true
 }
 func (g *gateway) dispatch(p *radio, now time.Time) {
+	p.expireLocation(now)
 	if !now.Before(p.expires) {
 		g.forget(p.id)
 		g.release(p)
@@ -423,6 +502,11 @@ func (g *gateway) dispatch(p *radio, now time.Time) {
 		}
 		j = p.jobs[0]
 		p.jobs = p.jobs[1:]
+	} else if q := p.location; q != nil && q.State == "queued" && p.ready && p.ars && !p.recovering && !p.refreshing &&
+		p.waiting == nil && !now.Before(p.checkAt) {
+		j.kind = "location"
+		j.data = q.request()
+		q.State = "sent"
 	} else {
 		if !p.ready || p.refreshing || p.waiting != nil || now.Before(p.checkAt) {
 			return
@@ -450,6 +534,8 @@ func (g *gateway) dispatch(p *radio, now time.Time) {
 	port := uint16(tmsPort)
 	if j.kind == "ars" {
 		port = arsPort
+	} else if j.kind == "location" {
+		port = locationPort
 	}
 	if j.kind == "probe" {
 		p.probes++
@@ -469,7 +555,7 @@ func (g *gateway) run() {
 		if now.Sub(clean) > time.Minute {
 			g.db.Exec("DELETE FROM registrations WHERE expires_ms<=?", now.UnixMilli())
 			g.db.Exec("DELETE FROM seen WHERE created<?", now.Unix()-86400)
-			g.db.Exec("UPDATE messages SET status='expired' WHERE status='queued' AND created<?", now.Unix()-86400)
+			g.expireMail(now)
 			g.db.Exec("UPDATE messages SET status='unconfirmed' WHERE status='aprs_pending' AND created<?", now.Unix()-300)
 			clean = now
 		}

@@ -1,0 +1,28 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-2.0-or-later
+description="P25 packet data gateway"
+supervisor=supervise-daemon
+command=/usr/local/lib/p25datagateway/launch
+command_user="${gateway_user:-p25data}"
+directory="${gateway_dir:-/var/lib/p25datagateway}"
+umask=0077
+respawn_delay=5
+respawn_max=5
+respawn_period=300
+retry="TERM/10/KILL/5"
+output_logger="logger -t $RC_SVCNAME -p daemon.info"
+error_logger="logger -t $RC_SVCNAME -p daemon.notice"
+
+depend() {
+    need localmount
+    use logger
+    after clock pistar-bindmounts
+    before pistar-mcp mmdvmhost
+}
+
+start_pre() {
+    if [ ! -s "$directory/gateway.json" ] || [ ! -s "$directory/api-token" ]; then
+        eerror "Missing gateway.json or api-token in the gateway directory"
+        return 1
+    fi
+}

@@ -2,8 +2,10 @@
   "Node": 1000001,
   "Port": 42030,
   "HTTP": 8085,
+  "WebListen": "",
   "Directory": "DMRIds.dat",
   "Database": "messages.sqlite",
+  "LRRP": {},
   "Radios": {
     "1000001": 7
   },

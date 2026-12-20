@@ -29,6 +29,9 @@ type config struct {
 	Port, HTTP                                int
 	Directory, Database, Token, Welcome, MQTT string
 	Radios                                    map[uint32]int
+	RadiosFile                                string
+	WebListen                                 string
+	LRRP                                      map[uint32]string
 	Echo, Route                               bool
 	APRS                                      aprsConfig
 }
@@ -84,18 +87,34 @@ type gateway struct {
 	c          config
 	db         *sql.DB
 	calls      map[uint32]string
+	slots      roster
 	peers      map[uint32]*radio
+	pool       *addressPool
 	connected  bool
 	request    uint32
 	seq        byte
 	host       net.Conn
 	telemetry  chan []byte
 	aprsOut    chan string
+	aprsOnline bool
 	verified   bool
 	subscribed map[uint32]map[string]bool
+	panel      panelState
 }
 
 func openGateway(c config) (*gateway, error) {
+	var slots roster
+	if c.RadiosFile != "" {
+		if c.Radios != nil {
+			return nil, errors.New("choose Radios or RadiosFile")
+		}
+		var err error
+		slots, err = readRoster(c.RadiosFile, c.Node)
+		if err != nil {
+			return nil, err
+		}
+		c.Radios = slots.active()
+	}
 	if c.Node == 0 || len(c.Radios) == 0 || len(c.Radios) > 32 || c.Database == "" || c.Port <= 0 || c.Port > 65535 || c.HTTP < 0 || c.HTTP > 65535 || c.HTTP != 0 && len(c.Token) < 24 || c.Welcome != "" && !validText(c.Welcome) {
 		return nil, errors.New("invalid configuration, check Node, Port, Radios, Database, Welcome and API token")
 	}
@@ -109,6 +128,7 @@ func openGateway(c config) (*gateway, error) {
 	}
 	db.SetMaxOpenConns(1)
 	g := &gateway{c: c, db: db, calls: names, peers: map[uint32]*radio{}, telemetry: make(chan []byte, 128), aprsOut: make(chan string, 32), subscribed: map[uint32]map[string]bool{}}
+	g.slots = slots
 	_, e = db.Exec(`
  PRAGMA busy_timeout=2000;
  PRAGMA journal_mode=WAL;
@@ -117,11 +137,21 @@ func openGateway(c config) (*gateway, error) {
  CREATE TABLE IF NOT EXISTS positions(node INTEGER,id INTEGER,lat REAL,lon REAL,expired INTEGER,seen INTEGER,PRIMARY KEY(node,id));
  CREATE TABLE IF NOT EXISTS subscriptions(node INTEGER,id INTEGER,target TEXT, PRIMARY KEY(node,id,target));
  CREATE TABLE IF NOT EXISTS seen(node INTEGER,stamp TEXT,created INTEGER, PRIMARY KEY(node,stamp));
- CREATE TABLE IF NOT EXISTS registrations(node INTEGER,id INTEGER,callsign TEXT,ip INTEGER,expires_ms INTEGER,PRIMARY KEY(node,id));
+ CREATE TABLE IF NOT EXISTS registrations(node INTEGER,id INTEGER,callsign TEXT,ip INTEGER,expires_ms INTEGER,alias INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(node,id));
  UPDATE messages SET status='uncertain' WHERE status IN ('sending','air_ack','aprs_pending');
  `)
 	if e == nil {
+		var columns int
+		e = db.QueryRow("SELECT count(*) FROM pragma_table_info('registrations') WHERE name='alias'").Scan(&columns)
+		if e == nil && columns == 0 {
+			_, e = db.Exec("ALTER TABLE registrations ADD COLUMN alias INTEGER NOT NULL DEFAULT 0")
+		}
+	}
+	if e == nil {
 		e = g.loadAPRS()
+	}
+	if e == nil {
+		e = g.initPanel()
 	}
 	if e != nil {
 		db.Close()
@@ -130,6 +160,7 @@ func openGateway(c config) (*gateway, error) {
 	return g, nil
 }
 func (g *gateway) event(kind string, id uint32, mid int64, state string) {
+	g.record(kind, id, mid, state)
 	log.Printf("%s radio=%d message=%d state=%s", kind, id, mid, state)
 	b, _ := json.Marshal(map[string]any{"node": g.c.Node, "event": kind, "radioId": id, "messageId": mid, "status": state, "time": time.Now().Unix()})
 	select {
@@ -199,6 +230,14 @@ func (g *gateway) api(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(401)
 		return
 	}
+	g.authorizedAPI(w, r)
+}
+func (g *gateway) authorizedAPI(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/api/v1/")
+	if strings.HasSuffix(path, "/location") {
+		g.locationAPI(w, r, path)
+		return
+	}
 	var input struct {
 		Destination uint32
 		Text        string
@@ -210,15 +249,35 @@ func (g *gateway) api(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(400)
 			return
 		}
-	} else if r.Method != "GET" {
+	} else if r.Method != "GET" && r.Method != "PUT" && r.Method != "DELETE" {
 		w.WriteHeader(405)
 		return
 	}
 	g.Lock()
 	defer g.Unlock()
-	path := strings.TrimPrefix(r.URL.Path, "/api/v1/")
 	var result any
-	if r.Method == "POST" {
+	if r.Method == "PUT" || r.Method == "DELETE" {
+		parts := strings.Split(path, "/")
+		if len(parts) != 4 || parts[0] != "radios" || parts[2] != "subscriptions" {
+			w.WriteHeader(404)
+			return
+		}
+		n, err := strconv.ParseUint(parts[1], 10, 24)
+		id, target := uint32(n), parts[3]
+		if err != nil || g.calls[id] == "" || target != "SELF" && !g.allowedGroup(target) {
+			w.WriteHeader(404)
+			return
+		}
+		if !g.c.APRS.Enable {
+			w.WriteHeader(409)
+			return
+		}
+		if g.setSub(id, target, r.Method == "PUT") == "DB ERROR" {
+			w.WriteHeader(503)
+			return
+		}
+		result = map[string]any{"id": id, "aprs": g.address(id), "subscriptions": g.subscribed[id]}
+	} else if r.Method == "POST" {
 		if path != "messages" {
 			w.WriteHeader(404)
 			return
@@ -237,7 +296,12 @@ func (g *gateway) api(w http.ResponseWriter, r *http.Request) {
 	} else {
 		switch {
 		case path == "health":
-			result = map[string]any{"node": g.c.Node, "host": g.connected, "aprsVerified": g.verified}
+			health := map[string]any{"node": g.c.Node, "host": g.connected, "authorized": len(g.calls), "aprsVerified": g.verified,
+				"aprsOnline": g.aprsOnline, "aprsMode": g.aprsMode()}
+			if g.pool != nil {
+				health["ipPool"] = map[string]any{"first": ipv4(g.pool.first), "last": ipv4(g.pool.last), "motorola": g.pool.motorola, "reserved": len(g.pool.address)}
+			}
+			result = health
 		case path == "radios" || strings.HasPrefix(path, "radios/"):
 			out := []any{}
 			for id, name := range g.calls {
@@ -245,13 +309,21 @@ func (g *gateway) api(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				info := map[string]any{"id": id, "callsign": name, "aprs": g.address(id), "registered": false, "subscriptions": g.subscribed[id]}
+				info["ssid"] = g.c.Radios[id]
+				if g.pool != nil && g.pool.address[id] != 0 {
+					info["reservedIP"] = ipv4(g.pool.address[id])
+				}
 				if p := g.peers[id]; p != nil {
 					info["registered"] = !p.recovering
 					info["recovering"] = p.recovering
 					info["expires"] = p.expires.Unix()
 					info["ars"] = p.ars
 					info["tms"] = p.ready
-					info["ip"] = fmt.Sprintf("%d.%d.%d.%d", p.ip>>24, byte(p.ip>>16), byte(p.ip>>8), byte(p.ip))
+					info["ip"] = ipv4(p.ip)
+					info["rfIP"] = ipv4(p.ip)
+					if p.alias {
+						info["rfIP"] = ipv4(motorolaIP(id))
+					}
 				}
 				out = append(out, info)
 			}
@@ -337,7 +409,29 @@ func (g *gateway) publish() {
 }
 func main() {
 	path := flag.String("config", "gateway.json", "configuration file")
+	webInit := flag.String("init-web", "", "create web credentials and a local HTTPS certificate for this IP, then exit")
+	file := flag.String("radios-file", "", "validate a roster and print list or updated candidate")
+	dir := flag.String("directory", "", "RadioID directory for roster mode")
+	node := flag.Uint("node", 0, "primary ID for roster mode")
 	flag.Parse()
+	if *webInit != "" {
+		if err := initWeb(*webInit); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if *file != "" {
+		if *node >= 0xffffff {
+			log.Fatal("invalid node ID")
+		}
+		if err := rosterCommand(os.Stdout, *file, *dir, uint32(*node), flag.Args()); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if flag.NArg() != 0 || *dir != "" || *node != 0 {
+		log.Fatal("unexpected arguments, check -radios-file")
+	}
 	raw, e := os.ReadFile(*path)
 	if e != nil {
 		log.Fatal(e)
@@ -363,6 +457,11 @@ func main() {
 	if c.HTTP != 0 {
 		srv := http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", c.HTTP), Handler: http.HandlerFunc(g.api), ReadTimeout: 4 * time.Second, WriteTimeout: 4 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 8192}
 		go func() { log.Fatal(srv.ListenAndServe()) }()
+	}
+	if c.WebListen != "" {
+		if err := g.startWeb(); err != nil {
+			log.Printf("web panel disabled: %v", err)
+		}
 	}
 	go g.publish()
 	go g.reload()

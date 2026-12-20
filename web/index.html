@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>P25 · Data Gateway</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23152023'/%3E%3Cpath d='M6 14v4m5-9v14m5-18v22m5-17v12m5-9v6' stroke='%2370ebbb' stroke-width='3'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/app.css">
+<script src="/locales.js" defer></script>
+<script src="/app.js" defer></script>
+</head>
+<body>
+<section id="login">
+ <div class="loginbox">
+  <header class="signal"><div class="brand"></div><div class="languages" role="group"></div><div class="art"></div></header>
+  <form id="auth">
+   <h1 data-i18n="signIn"></h1>
+   <p class="muted" data-i18n="accessHelp"></p>
+   <label for="key" data-i18n="accessKey"></label>
+   <input id="key" name="password" type="password" autocomplete="current-password" maxlength="256" required>
+   <p id="loginError" class="error" role="alert"></p>
+   <button class="primary" type="submit"><span data-i18n="login"></span> <span data-icon="right"></span></button>
+  </form>
+ </div>
+</section>
+<div id="shell" hidden>
+ <aside>
+  <div class="brand"></div>
+  <nav></nav>
+  <div class="languages" role="group"></div>
+  <div class="sidefoot">
+   <div id="node"></div>
+   <button data-act="logout"><span data-icon="logout"></span><span data-i18n="logout"></span></button>
+  </div>
+ </aside>
+ <main>
+  <div class="top">
+   <div><h1 id="title"></h1><p id="sync"></p></div>
+   <div class="actions">
+    <button class="icon" data-act="refresh"><span data-icon="refresh"></span></button>
+    <button class="primary" data-act="compose"><span data-icon="plus"></span><span data-i18n="compose"></span></button>
+    <button class="icon mobile" data-act="logout"><span data-icon="logout"></span></button>
+   </div>
+  </div>
+  <div role="alert" id="warning" hidden></div>
+  <div id="content"></div>
+ </main>
+</div>
+<dialog id="modal"><div id="inside"></div></dialog>
+<div id="notice" role="status" hidden></div>
+</body>
+</html>
