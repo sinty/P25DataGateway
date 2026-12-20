@@ -1,0 +1,23 @@
+{
+  "Node": 1000001,
+  "Port": 42030,
+  "HTTP": 8085,
+  "Directory": "DMRIds.dat",
+  "Database": "messages.sqlite",
+  "Radios": {
+    "1000001": 7
+  },
+  "Echo": true,
+  "Route": true,
+  "Welcome": "",
+  "MQTT": "",
+  "APRS": {
+    "Enable": false,
+    "Transmit": false,
+    "LoginID": 1000001,
+    "Server": "rotate.aprs2.net:14580",
+    "Groups": [
+      "BLN0TEST"
+    ]
+  }
+}

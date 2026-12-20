@@ -1,0 +1,8 @@
+gateway.json
+DMRIds.dat
+*.sqlite*
+*.db*
+*.exe
+/p25datagateway
+/bin/
+.env
