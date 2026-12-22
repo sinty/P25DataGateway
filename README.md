@@ -1,36 +1,51 @@
 # P25DataGateway
 
-Experimental packet data services for one duplex P25 Phase 1 conventional hotspot and up to 32 authorised radio IDs. The companion [MMDVM-Host data/p25 branch](https://github.com/sinty/MMDVM-Host/tree/data/p25) handles the radio link, registration and selective retransmission. This Go service handles ARS, TMS messaging, delivery receipts, a persistent SQLite queue, optional APRS-IS messaging and one-time LRRP location requests. The existing P25Gateway continues to carry voice.
+P25DataGateway is an experimental Go service for one duplex P25 Phase 1 conventional hotspot and up to 32 authorised radio IDs. It lets radios exchange data without pressing the push-to-talk button.
 
-The embedded management panel supports English and Russian. Choose **EN** at sign-in or open `/?lang=en`. The screenshot shows simulated radios. RF testing used one APX 6000. Multi-radio routing and APRS message acknowledgements were tested with local fixtures.
+- Use the [MMDVMHost data/p25 branch](https://github.com/sinty/MMDVM-Host/tree/data/p25) for radio registration and selective retransmission of missing blocks. The gateway checks Automatic Registration Service (ARS) and Text Messaging Service (TMS) readiness.
+- Exchange texts, route messages locally and queue offline delivery in SQLite. Track radio acknowledgements and TMS receipts separately.
+- Recover eligible sessions after a restart. Inspect status through the HTTP API, MQTT events or the optional browser panel.
+- Optionally bridge messages to APRS-IS or request a single LRRP report from an authorised radio.
+
+**[Architecture and sequence diagrams][architecture] · [Interactive P25 packet explorer](https://sinty.github.io/P25DataGateway/) · [APX radio setup and troubleshooting][radio-setup]**
+
+P25Gateway continues to carry voice. P25DataGateway accepts one host connection over the P25D v1 protocol. It does not route traffic between hotspots or provide general IP access to the LAN. The embedded management panel runs separately from the Pi-Star OS dashboard.
+
+RF tests with one APX 6000 confirmed registration, TMS delivery, recovery after a restart and selective block retransmission in both directions. Tests of multi-radio routing and APRS acknowledgements used local simulators. The screenshot below shows simulated radios.
 
 ![P25DataGateway overview with two simulated radios](docs/overview-en.png)
 
 ## Getting started
 
-1. With Go 1.22.1 or later, run `go test -timeout 45s ./...` and `go build -o bin/P25DataGateway .`. The tests use local fixtures and require no radio.
-2. Copy [gateway.example.json](gateway.example.json) to `gateway.json` in a private working directory. Replace the sample node and radio IDs, set the path to a local Radio ID directory and choose a writable database path. The default configuration leaves APRS-IS, location requests and the web panel disabled. Set a random `P25_API_TOKEN` of at least 24 characters for the loopback HTTP API or set `HTTP` to 0.
-3. Configure the matching host with duplex enabled, RemoteGateway disabled, matching FNEIds and the P25 Data Network section shown below. The host connects to the gateway on loopback TCP port 42030 by default. Run `sh run.sh` on macOS or Linux, or `.\run.ps1` in Windows PowerShell, from the checkout with your local configuration.
-4. For the optional UI, run `P25DataGateway -init-web 192.168.1.25` using the gateway binary in the service working directory. Substitute the host’s private LAN address. Set `"WebListen": "192.168.1.25:8443"` and restart the service. Compare the HTTPS certificate fingerprint with the one printed during setup before entering the key from `web-access`. Keep that file, the TLS key, the database and your credentials private.
+1. Install Go 1.22.1 or later. Run `go test -timeout 45s ./...`, `go vet ./...` and `go build -o bin/P25DataGateway .`. Tests use temporary data and local sockets.
+2. Copy [gateway.example.json](gateway.example.json) to a private `gateway.json`. Set `Node` to the host's P25 ID and `Database` to a writable SQLite path. Set `Directory` to a trusted local Radio ID export with numeric ID and callsign separated by whitespace, comma or semicolon. Keep it current. Registration performs no online lookup.
+3. Set `Radios` to a map of permitted LLIDs to APRS SSIDs (0–15). SSID 0 leaves a callsign unchanged and 7 turns N0CALL into N0CALL-7. The numeric ID is the registration key. ID 2 belongs to the service. Replace the sample ID 1000001 on both sides.
+4. Follow the [host and radio checklist][radio-setup]. Set `Duplex=1` and `RemoteGateway=0` on the host. Configure a local `[DMR Id Lookup]` file and list the permitted radio IDs in `FNEIds`. For the first test, leave APRS-IS, location requests and the panel disabled.
+5. Set a random `P25_API_TOKEN` of at least 24 characters or disable the API with `HTTP=0`. Start the gateway before MMDVMHost. Keep credentials, SQLite, the directory file and backups private. The database holds plaintext texts and can hold voice positions. Limit access to local sockets and the broker.
 
-## О проекте
+Run from the checkout after editing the configuration. The examples create a temporary API token for the current shell. Use a securely stored token for a persistent service.
 
-Экспериментальная служба для одного дуплексного MMDVMHost и нескольких Radio ID. Существующий P25Gateway продолжает передавать речь. На APX 6000 проверены восстановление связи и выборочная досылка блоков в обоих направлениях. Интерфейс P25D v1 и условия восстановления описаны в [памятке разработчика](AGENTS.md).
+**Windows PowerShell**
 
-## Подключение
+```powershell
+if (-not (Test-Path gateway.json)) { Copy-Item gateway.example.json gateway.json }
+.\run.ps1 -Test
+$env:P25_API_TOKEN = [guid]::NewGuid().ToString("N")
+.\run.ps1 -Config gateway.json
+```
 
-1. Нужен форк MMDVMHost с поддержкой `[P25 Data Network]`. Включить Duplex, отключить RemoteGateway, настроить справочник DMR Id Lookup и список `FNEIds` в секции P25. SelfOnly дополнительно ограничивает приём. Внешний шлюз заменяет встроенный обработчик приложений.
-2. Установить Go 1.22.1 или новее. Из каталога службы скопировать `gateway.example.json` в `gateway.json`. Указать Node с ID хотспота, Directory с путём к локальному файлу Radio ID и Database в доступном для записи закрытом каталоге. Directory читается напрямую. Нужны столбцы ID и позывной через пробел, табуляцию, запятую или точку с запятой. Происхождение и свежесть локального экспорта проверяет владелец. Сетевого запроса в RadioID.net при регистрации нет.
-3. В Radios перечислить до 32 разрешённых Radio ID, совпадающих с LLID и допуском хоста. Значение для каждого ID задаёт APRS SSID от 0 до 15. При 0 используется позывной без суффикса. При 7 для N0CALL получается N0CALL-7. SSID различает устройства с одним позывным, ключом регистрации остаётся числовой Radio ID. Служебный адрес 2 зарезервирован.
-4. Для HTTP задать в окружении `P25_API_TOKEN` со случайным секретом длиной от 24 символов. При HTTP=0 API отключён. База хранит тексты, состояния и координаты без шифрования. Доступ к каталогу, TCP и локальному брокеру должен быть ограничен доверенными приложениями. Радиоидентификатор и позывной сами по себе не подтверждают личность.
+**macOS or Linux**
 
-В примере используется условный ID 1000001. Замените его своим разрешённым ID в обоих файлах. На Pi-Star с автоматической генерацией INI настройки вносит управляющее ПО. Стендовые ограничения доступа задаются отдельно на стороне хоста.
+```sh
+test -e gateway.json || cp gateway.example.json gateway.json
+sh run.sh --test
+export P25_API_TOKEN="$(openssl rand -hex 24)"
+sh run.sh gateway.json
+```
 
-### Общий список с хостом
+## Host addressing
 
-В режиме управляемого пула можно заменить поле `Radios` полем `"RadiosFile": "/etc/p25-lab/radios.conf"`. Первая строка должна содержать активный ID узла Node. Допустимо до 32 уникальных записей в формате `ID SSID`, один пробел, десятичные числа без начальных нулей и LF в конце каждой строки. Значение `-` вместо SSID отключает станцию с сохранением места в пуле. Хост должен передавать IP_POOL с теми же ID в том же порядке, включая отключённые слоты. Только стендовая версия Pi-Star читает файл непосредственно на стороне хоста.
-
-Для проверки списка используй `P25DataGateway -radios-file radios.conf -directory DMRIds.dat -node 1000001 list`. Варианты `add ID SSID`, `remove ID` и `ssid ID SSID` вместо list печатают новый проверенный файл в stdout. Не перенаправляй вывод поверх исходного файла. Управляющая служба должна записать результат в отдельный файл, проверить успех команды, остановить оба процесса, заменить файл атомарно и запустить сначала шлюз, затем хост. При первом переходе сохрани прежние привязки ID и SSID. Шлюз сохраняет подписки и сессии разрешённых станций. При последующем отзыве доступа или смене позывного либо SSID он очищает подписки, позицию и аренду затронутой станции, а ожидающие сообщения с её участием переводит в held.
+Add these settings to the corresponding sections of the MMDVMHost INI file. The host connects to the gateway on `127.0.0.1:42030` over TCP. Enabling the external gateway replaces the host's built-in application handlers. The host still applies `SelfOnly` and its whitelist. If Pi-Star generates the INI file, check these settings again after saving a profile.
 
 ```ini
 [P25]
@@ -43,54 +58,36 @@ Enable=1
 GatewayPort=42030
 ```
 
-### Адреса станций
+MMDVMHost defines the address pool and sends it to the gateway each time it connects. The first ID in `FNEIds` reserves `10.25.0.10`. A second ID would reserve `10.25.0.11`. Reservations persist while radios are offline. Use the registration status to check whether a radio is connected.
 
-Единственный источник пула — секция `[P25]` MMDVMHost. Новый шлюз получает таблицу при каждом подключении хоста. В gateway.json задаются допуск и APRS SSID. Порядок ключей Radios на адреса не влияет.
+The order of keys in `Radios` has no effect on addresses. Append new IDs to `FNEIds` to preserve existing reservations. Reordering or deleting entries can shift addresses, invalidate saved registrations and require changes to static radio profiles.
 
-В указанном примере первый ID из FNEIds получает 10.25.0.10, второй получит 10.25.0.11. Резерв существует даже для выключенной станции. Для сохранения адресов добавляйте новые ID в конец списка. Удаление или перестановка элементов сдвигает следующие адреса. При изменении привязки сервер отбрасывает несовпадающую сохранённую регистрацию. Перед редактированием проверьте статические адреса в станциях.
+| Host option | Effect |
+| --- | --- |
+| `FNEIPPool` | Inclusive range within one private /24, host octets 1–254. Exclude 10.0.0.2 and allow one slot per ID. An invalid range disables registration. |
+| `FNEIPMotorola=0` | Strict mode. Each radio must use its reservation. |
+| `FNEIPMotorola=1` | Permit the same ID's verified automatic address on RF after a zero-address CONNECT and valid ARS. The gateway still uses the reservation. |
 
-| Параметр хоста | Действие |
-|---|---|
-| FNEIPPool | Включительные границы одного частного диапазона /24. Допустимы окончания 1–254. В диапазон не должен попадать сервер 10.0.0.2. У каждого из максимум 32 ID должен быть свой адрес |
-| FNEIPMotorola=0 | Строгий режим. Пакеты от станции должны приходить с её зарезервированного IP |
-| FNEIPMotorola=1 | Совместимость с автоматической адресацией Motorola. После валидного ARS хост может использовать в эфире автоматический адрес этого же ID. Датаграммы шлюза сохраняют адрес из пула |
+Omit both pool options for legacy addressing. No LAN route is created. A zero-address CONNECT gets the reserved address in ACCEPT when pooling is enabled. The radio must acknowledge ACCEPT before the lease becomes active. For upgrades from version 04, stop the service and back up SQLite including any WAL before the first start. The gateway adds an alias field to saved registrations. Update both components for pool support.
 
-Для старого режима уберите оба параметра. Неверный диапазон отключает регистрацию. Адреса используются внутри P25, маршрут в локальную сеть не создаётся. Запрос CONNECT с нулевым IP получает зарезервированный адрес в ACCEPT. Для активации нужен ACK станции. Резерв не является признаком доступности.
+### Managed radio list
 
-При обновлении с версии 04 остановите шлюз и сохраните резервную копию SQLite вместе с WAL, если он существует. При первом запуске новая версия добавляет в registrations признак использования автоматического адреса. Для работы с пулом обновите обе стороны.
+An installation with a matching host integration can replace `Radios` with `"RadiosFile": "/etc/p25-lab/radios.conf"`. Only the separate Pi-Star test build reads this file directly on the host. The public fork uses `FNEIds`. The first record must be the active Node. Use up to 32 unique lines of `ID SSID`, one space, decimal numbers without leading zeros and an LF after each line. A dash in place of SSID disables a radio while preserving its slot. IP_POOL must match the full order, including disabled slots.
 
-Запуск и автономная проверка из каталога P25DataGateway. Тесты используют временные файлы и локальные сокеты. В примерах при запуске создаётся токен для текущего сеанса оболочки. Для постоянной службы передайте сохранённый секрет через её окружение.
+Validate with `P25DataGateway -radios-file radios.conf -directory DMRIds.dat -node 1000001 list`. Replace `list` with `add ID SSID`, `remove ID` or `ssid ID SSID` to print a revised list. Write to a separate file and check success before stopping both services and replacing the file atomically. Start the gateway first. Preserve existing mappings on first migration. Later revocations or callsign/SSID changes clear affected subscriptions, positions and leases and put pending messages involving the radio on hold (`held`).
 
-**Windows, PowerShell**
+## Alpine Linux with OpenRC
 
-```powershell
-if (-not (Test-Path gateway.json)) { Copy-Item gateway.example.json gateway.json }
-.\run.ps1 -Test
-$env:P25_API_TOKEN = [guid]::NewGuid().ToString("N")
-.\run.ps1 -Config gateway.json
-```
-
-**macOS или Linux, sh**
-
-```sh
-test -e gateway.json || cp gateway.example.json gateway.json
-sh run.sh --test
-export P25_API_TOKEN="$(openssl rand -hex 24)"
-sh run.sh gateway.json
-```
-
-## Автозапуск на Alpine Linux с OpenRC
-
-В [deploy/openrc](deploy/openrc) находятся служба и её точка входа для сборки Linux. Исполняемый файл должен соответствовать архитектуре устройства. Для установки нужны права администратора. Эти команды рассчитаны на первую установку из каталога проекта с готовым бинарником P25DataGateway.
+[deploy/openrc](deploy/openrc) provides a service and launcher. For a first installation, build the binary for the target architecture and run these commands as an administrator from the project directory.
 
 ```sh
 install -d -o root -g root -m 0755 /usr/local/lib/p25datagateway
-install -o root -g root -m 0755 P25DataGateway /usr/local/bin/P25DataGateway
+install -o root -g root -m 0755 bin/P25DataGateway /usr/local/bin/P25DataGateway
 install -o root -g root -m 0755 deploy/openrc/launch /usr/local/lib/p25datagateway/launch
 install -o root -g root -m 0755 deploy/openrc/p25datagateway /etc/init.d/p25datagateway
 ```
 
-По умолчанию нужен существующий непривилегированный пользователь `p25data` с каталогом `/var/lib/p25datagateway`. Для установки на другой путь укажите в принадлежащем root файле `/etc/conf.d/p25datagateway` переменные `gateway_user` и `gateway_dir`. В рабочем каталоге с правами 0700 разместите `gateway.json`, файл `api-token` с токеном в одну строку и существующую базу. Дайте файлам права 0600 и владельца службы. Убедитесь, что пользователь может читать справочник, а параметр Database указывает на нужную SQLite. Перед переходом с ручного запуска остановите старый процесс и сохраните базу вместе с WAL. Два экземпляра с общей базой запускать нельзя.
+The default service account is an existing unprivileged `p25data` user with working directory `/var/lib/p25datagateway`. Override `gateway_user` and `gateway_dir` in root-owned `/etc/conf.d/p25datagateway`. Give the service user a private directory (0700) containing `gateway.json`, a single-line `api-token` file and any existing database (0600). Check directory lookup access and the configured database path. Stop old processes and back up the database and WAL before migration. Never run two instances against one database.
 
 ```sh
 rc-update add p25datagateway default
@@ -98,77 +95,96 @@ rc-service p25datagateway start
 rc-service p25datagateway status
 ```
 
-Служба стартует до pistar-mcp или mmdvmhost. Контроль процесса выполняет supervise-daemon. Журнал направляется в syslog. Секрет читается после смены пользователя. Установка шлюза не меняет бинарник хоста и настройки радиоответов. Для восстановления сессии нужны совместимый хост, действующая аренда, корректные часы и возможность обмена TMS при первом подключении. Для отключения автозапуска выполните `rc-update del p25datagateway default`, для остановки — `rc-service p25datagateway stop`.
+The service starts before pistar-mcp or mmdvmhost. The launcher reads the secret after switching users. `supervise-daemon` supervises the process and logs go to syslog. Installation leaves the host and RF reply policy unchanged. Recovery requires correct clocks, an unexpired lease and a reachable radio during the initial host snapshot. To stop the service use `rc-service p25datagateway stop`. To disable autostart use `rc-update del p25datagateway default`.
 
-## Встроенная панель управления
+## Embedded panel
 
-**English UI.** Open the panel with `/?lang=en` or select **EN** on the sign-in screen or in the navigation menu. The browser remembers your selection. Use `/?lang=ru` to open the Russian interface. Switching languages preserves unsaved settings and leaves radio messages unchanged.
+The binary includes the panel's HTML, CSS and JavaScript. An empty `WebListen` disables the panel. The local API uses its own token on loopback.
 
-Переключатель RU / EN есть на экране входа и в меню. Язык из ссылки приоритетнее сохранённого выбора. При отсутствии обоих используется русский для браузеров с основным языком ru и английский для остальных.
+Select **EN** at sign-in or in the navigation menu to use the panel in English. The browser remembers your choice. Opening `/?lang=en` or `/?lang=ru` overrides that choice. With no saved selection or URL override, the panel uses Russian for browsers whose primary language is Russian and English otherwise. Switching languages preserves drafts, unsaved settings and message text.
 
-Шлюз содержит HTML, CSS и JavaScript. Для запуска достаточно одного бинарного файла. Пустое поле `WebListen` отключает панель по умолчанию. Служебный API для программ по-прежнему работает на loopback и использует свой токен.
+1. As the service user, run `P25DataGateway -init-web 192.168.1.25` in the private working directory, substituting the device's private LAN IPv4. This creates a separate `web-access` sign-in key, `web-tls.key` and a one-year self-signed `web-tls.crt` without overwriting existing files.
+2. Set `"WebListen": "192.168.1.25:8443"` and restart. Choose a free port from 1024 through 65535. Keep the panel off the public internet.
+3. Open `https://192.168.1.25:8443/` and verify the SHA-256 certificate fingerprint against the initialisation output through a trusted channel before entering the sign-in key. An administrator can read history and send TMS. To rotate keys, secure all three files in a private archive outside the working directory, initialise again and restart.
 
-1. В рабочем каталоге шлюза от имени пользователя службы выполните `P25DataGateway -init-web 192.168.1.25`, подставив адрес своего устройства. Каталог должен быть доступен только пользователю службы. Команда создаёт отдельный ключ входа `web-access`, закрытый ключ `web-tls.key` и самоподписанный сертификат `web-tls.crt` на год. Существующие файлы не перезаписываются.
-2. Укажите в `gateway.json` поле `"WebListen": "192.168.1.25:8443"` и перезапустите шлюз. Для HTTPS используйте конкретный частный IPv4 и свободный порт от 1024 до 65535. Не публикуйте панель в интернете.
-3. Откройте `https://192.168.1.25:8443/`. Перед вводом ключа сверьте SHA-256 сертификата с выводом команды инициализации через доверенный канал. Введите содержимое `web-access`. Администратор видит историю переписки и может отправлять TMS. Для смены ключей перенесите все три файла в защищённый архив, повторите инициализацию и перезапустите процесс.
+For loopback or SSH use `-init-web 127.0.0.1` and `"WebListen": "127.0.0.1:8086"`. This creates just the sign-in key. An example tunnel is `ssh -N -L 127.0.0.1:8086:127.0.0.1:8086 user@host`. Open `http://127.0.0.1:8086/` using the exact configured host and port.
 
-Для работы только на локальной машине или через SSH используйте `-init-web 127.0.0.1` и `"WebListen": "127.0.0.1:8086"`. В этом режиме создаётся только ключ входа. Пример туннеля — `ssh -N -L 127.0.0.1:8086:127.0.0.1:8086 user@host`. Открывайте `http://127.0.0.1:8086/`. Имя и порт в браузере должны совпадать с WebListen.
+The panel shows registration, addresses, ARS, TMS, queues, subscriptions, authorised LRRP requests and the last 100 events. Echo, routing, welcome text, queue lifetime and blocks on APRS transmission or location requests take effect immediately. Shortening the lifetime can expire pending messages. Overrides persist per Node in SQLite `web_preferences` even after disabling the panel. Restore file defaults in Settings. The panel cannot grant extra system permissions or change the roster, pool or credentials.
 
-Через панель доступны регистрация и IP станций, ARS, TMS, очередь, подписки APRS-IS, разовый запрос LRRP при наличии разрешения и последние 100 событий. Эхо, маршрутизация, приветствие, срок очереди и запреты передачи APRS и запросов GPS применяются сразу. Сокращение срока очереди может сразу исключить старые заявки. Параметры сохраняются в SQLite в `web_preferences` для данного Node, в том числе при отключённой панели. Чтобы снова применять значения из файла, восстановите их в разделе «Настройки». Панель не расширяет системные разрешения и не меняет список Radio ID, IP-пул или учётные данные.
+## Registration and messaging
 
-## TMS и API
+The gateway reports three stages separately.
 
-Регистрация CAI, подтверждение ARS и ответ TMS отображаются отдельно. Если при отправке ответа ARS истекло время ожидания канального подтверждения, шлюз планирует один повтор через 1,1 с (`ars_retry`). После повторного тайм-аута появляется событие `ars_timeout`. Новый запрос регистрации от станции заменяет запланированный ответ. Для начала проверки TMS по-прежнему необходимо подтверждение ARS.
+1. **P25 Common Air Interface (CAI)** — The host activates the lease when the radio acknowledges `ACCEPT`.
+2. **ARS (UDP 4005)** — The radio registers with the service. If the radio fails to acknowledge the ARS reply, the gateway schedules one retry after 1.1 seconds (`ars_retry`). A new registration request replaces the pending reply. A second timeout produces `ars_timeout`.
+3. **TMS (UDP 4007)** — After the ARS acknowledgement, the gateway sends a service check. A reply from the TMS application confirms readiness.
 
-Команды отправляются новым сообщением TMS на номер 2. `ID` и `STATUS` возвращают идентификатор, позывной и состояние APRS. `ECHO текст` возвращает текст. `HELP` показывает команды. При Echo=true прочий текст для 2 возвращается целиком, в том числе цитата, если APX включила её в ответ. При Route=true шлюз ставит в очередь текст, принятый от одной станции для другой разрешённой станции. При прямой IP-адресации радиопакета хосту нужна известная сессия адресата. Предел текста составляет 200 кодовых единиц UTF-16.
+### TMS commands
 
-Базовый адрес API по умолчанию `http://127.0.0.1:8085/api/v1/`. Требуется заголовок `Authorization: Bearer <токен>`.
+Send a new TMS message to **2**. `ID` and `STATUS` report identity and APRS status. `HELP` lists commands. `ECHO text` returns the text. With `Echo=true` other text to 2 is echoed in full, including any quotation added by the radio. With `Route=true` the gateway queues messages for another permitted radio. Direct peer IP addressing requires a known destination session at the host. The limit is 200 UTF-16 code units.
 
-| Запрос | Результат |
-|---|---|
-| GET health | Состояние соединения хоста, ID узла, aprsOnline, aprsVerified, aprsMode и ipPool при включённом пуле |
-| GET radios или radios/1000001 | reservedIP — резерв даже вне сеанса, ip — адрес сеанса у шлюза, rfIP — адрес радиоинтерфейса по текущей привязке. Также возвращаются регистрация, восстановление, ARS, TMS и подписки |
-| POST messages | JSON `{"destination":1000001,"text":"TEST"}`. Ответ 202 означает приём в очередь |
-| GET messages или messages/1 | До 100 последних записей или одна по номеру |
-| POST или GET radios/1000001/location | Разовый запрос LRRP без тела или проверка статуса последнего запроса |
-| GET positions | Последние координаты, извлечённые хостом из голосовых кадров P25 |
-| PUT или DELETE radios/1000001/subscriptions/SELF | Включить или выключить личную подписку. Для групп вместо SELF укажите имя из Groups. Тело запроса не требуется |
+### Local HTTP API
 
-`queued` означает ожидание, `air_ack` подтверждает приём пакета по радио, `delivered` требует квитанции TMS. Прочтение человеком не отслеживается. Срок ожидания в очереди 24 часа. При потере связи после начала отправки результат может быть `uncertain`. Такие тексты автоматически не повторяются. Если указан адрес MQTT, события без текста публикуются в `p25data/events`.
+The default API base is `http://127.0.0.1:8085/api/v1/`. Send `Authorization: Bearer <token>` with each request.
+
+| Request | Result |
+| --- | --- |
+| `GET health` | Host link, Node, aprsOnline, aprsVerified, aprsMode and optional ipPool |
+| `GET radios` or `GET radios/1000001` | Reservation (reservedIP), logical lease (ip), radio address (rfIP), registration, recovery, ARS, TMS and subscriptions |
+| `POST messages` | Example body `{"destination":1000001,"text":"TEST"}`. HTTP 202 means queued. |
+| `GET messages` or `GET messages/1` | Up to 100 recent records or one by number |
+| `POST` or `GET radios/1000001/location` | Request one report with an empty POST or read its latest status |
+| `GET positions` | Latest positions from P25 voice frames |
+| `PUT` or `DELETE radios/1000001/subscriptions/SELF` | Enable or disable personal delivery without a body. Replace SELF with a configured group for group subscriptions. |
+
+### Delivery status
+
+| Status | Meaning |
+| --- | --- |
+| `queued` | The message is waiting for transmission. The default queue lifetime is 24 hours. |
+| `sending` | Transmission has started. |
+| `air_ack` | The radio has acknowledged the packet over the air. |
+| `delivered` | The gateway has received a TMS delivery receipt. It cannot tell whether anyone has read the message. |
+| `uncertain` | The connection was lost after transmission started and the outcome is unknown. The gateway does not resend the message automatically. |
+
+With MQTT configured, the gateway publishes events without message text to `p25data/events`. See [registration, retries and delivery states][architecture] for details.
 
 ## APRS-IS
 
-В конфигурации примера APRS выключен. Для локальных тестов предусмотрен имитатор в go test. При включённом APRS.Enable шлюз использует один логин LoginID и [фильтр сообщений g/](https://www.aprs-is.net/javAPRSFilter.aspx). Внутри фильтра указаны адреса станций и групп. Подписки сохраняются в SQLite. Приём адресован конкретному сочетанию позывного и SSID.
+APRS is disabled in the example. Tests use a local simulator. With `APRS.Enable` the gateway uses one LoginID and a [g/ message filter](https://www.aprs-is.net/javAPRSFilter.aspx) for radio and group addresses. Subscriptions persist in SQLite. Personal delivery matches the exact callsign and SSID.
 
-Отправляйте команды через TMS → Compose на номер 2. Для ответа на входящее сообщение создайте новую команду с позывным исходного отправителя. Многострочные команды с цитатой отбрасываются.
+Use TMS Compose to send commands to 2. To reply, compose a fresh command addressed to the original sender. Multiline commands with quotations are rejected.
 
-| Команда | Действие |
-|---|---|
-| `APRS STATUS` | Показывает адрес, состояние сети и личной подписки. DISABLED означает выключенную интеграцию, OFFLINE — отсутствие сеанса, RX ONLY — только приём, RX/TX — разрешены приём и передача |
-| `APRS ON`, `APRS OFF` | Управляют личным приёмом и возможностью отправки. Групповые подписки сохраняются отдельно |
-| `APRS N0CCC-9 Hello` | Отправить Hello на N0CCC-9. APRS QUEUED означает постановку в очередь. Ответ ack или rej обрабатывается отдельно |
-| `SUB BLN0TEST`, `UNSUB BLN0TEST`, `LIST` | Подписка и отписка по адресату из Groups, просмотр подписок. SELF зарезервирован для личной подписки |
+| Command | Action |
+| --- | --- |
+| `APRS STATUS` | Show the address, personal subscription and mode (DISABLED, OFFLINE, RX ONLY or RX/TX). |
+| `APRS ON`, `APRS OFF` | Change personal reception and sending eligibility. Group subscriptions are separate. |
+| `APRS N0CCC-9 Hello` | Queue a message for N0CCC-9. `APRS QUEUED` confirms queue admission. A separate `ack` or `rej` reports the recipient's response, if available. |
+| `SUB BLN0TEST`, `UNSUB BLN0TEST`, `LIST` | Manage configured Groups. SELF is reserved for personal delivery. |
 
-### Несколько позывных на одном хотспоте
+### Multiple callsigns on one hotspot
 
-При LoginID=1000001 и Radios=`{"1000001":7,"1000002":8}` справочник может дать N0AAA и N0BBB. Логин соединения будет N0AAA-7. Команда второй станции создаст пакет с источником N0BBB-8. Ответ на N0BBB-8 попадёт в очередь 1000002. Для нескольких станций с общим позывным задайте разные SSID. Одинаковые итоговые адреса при включённой интеграции недопустимы. Включайте только разрешённые ID и позывные. Radio ID в эфире не подтверждает личность оператора.
+For `LoginID=1000001` and `Radios={"1000001":7,"1000002":8}` with N0AAA and N0BBB in the directory, the login is N0AAA-7. The second radio sends as N0BBB-8. Replies to N0BBB-8 go to 1000002. Assign different SSIDs to devices sharing a callsign. Enabled APRS requires unique addresses. Use only authorised identities. Radio IDs provide no proof of identity.
 
-Номер квитанции сверяется вместе с адресами отправителя и получателя. Входящий номерной пакет подтверждается при приёме в очередь шлюза, если разрешена передача. Доставка на станцию подтверждается отдельно по TMS. Повторы одинакового пакета в течение 30 минут подтверждаются снова без новой записи. Лимит очереди входящих APRS на одну станцию составляет 10 незавершённых сообщений. Тексты APRS-IS публичны. Координаты из P25DataGateway на сервер не отправляются.
+The gateway matches receipts by sender, recipient and message number. When transmission is permitted it acknowledges numbered incoming messages on queue admission. TMS delivery is separate. Duplicates within 30 minutes get another acknowledgement without another queue entry. Each radio can have ten pending inbound APRS messages. If an `ack` or `rej` arrives before the gateway sends the `APRS QUEUED` notice for the same destination and number, the gateway marks the notice as `superseded`.
 
-Если итоговый ack или rej уже получен и сохранён, ещё не отправленное уведомление APRS QUEUED с тем же номером и адресатом получает статус superseded. Шлюз отдельно учитывает квитанцию APRS и подтверждение доставки уведомления по TMS.
+### Connecting to APRS-IS
 
-### Подключение
+APRS-IS texts are public. This gateway sends no coordinates to APRS-IS.
 
-На Pi-Star с OpenRC для использования настроенного профиля добавьте в /etc/conf.d/p25datagateway строку `export P25_APRS_INI=/etc/aprsclients/APRSGateway.ini`. Убедитесь, что пользователь службы может прочитать файл. При запуске служба сверяет позывной LoginID без SSID и адрес сервера с профилем. Изменение профиля требует перезапуска шлюза. Код доступа не помещайте в JSON, журнал или репозиторий. Для приёма без передачи укажите Enable=true, Transmit=false. При работе через обычный TCP не рассчитывайте на конфиденциальность соединения.
+On Pi-Star with OpenRC, an existing profile can be selected with `export P25_APRS_INI=/etc/aprsclients/APRSGateway.ini` in `/etc/conf.d/p25datagateway`. Grant the service read access. Startup checks the LoginID base callsign and server endpoint against the profile. Restart after changes. Keep passcodes out of JSON, logs and Git. For reception only set `Enable=true` and `Transmit=false`. Plain TCP offers no confidentiality.
 
-Исходящая команда `APRS CALL-7 текст` требует включённой личной подписки, APRS.Transmit, переменной окружения APRS_IS_PASSCODE и [проверенного логина](https://www.aprs-is.net/Connecting.aspx). Используйте только свои разрешённые позывные. Шлюз ограничивает отправку четырьмя сообщениями в минуту на ID. Разрешено от 1 до 67 печатных ASCII-символов, кроме `|`, `~` и `{` по [APRS101](https://www.aprs.org/doc/APRS101.PDF#page=81). Квитанция APRS и подтверждение доставки по TMS независимы. Публичная передача в этих испытаниях не выполнялась.
+Outbound messaging requires a personal subscription, `APRS.Transmit`, `APRS_IS_PASSCODE` and a [verified login](https://www.aprs-is.net/Connecting.aspx). The gateway limits each ID to four messages per minute and 1–67 printable ASCII characters excluding `|`, `~` and `{`. See [APRS101](https://www.aprs.org/doc/APRS101.PDF#page=81). Public transmission was outside the test scope.
 
-## Разовый запрос местоположения
+## One-time location request
 
-По умолчанию LRRP выключен. Для своей станции укажи, например, `"LRRP": {"1000001":"N0AAA-7"}` в корне конфигурации. Числовой ID должен быть разрешён, а позывной с SSID должен совпадать с текущей записью шлюза. Подключение к APRS-IS для этого не требуется. Нужен хост с поддержкой Motorola Immediate Location Request на UDP 4001. Данные в эфире на открытом канале могут принять посторонние.
+LRRP defaults to off. For an authorised radio, add a matching root-level entry such as `"LRRP": {"1000001":"N0AAA-7"}`. The ID and current callsign-SSID must match. APRS-IS is independent. The host must support a Motorola immediate request on UDP 4001. Clear radio traffic can be received by others.
 
-В локальном API с Bearer-токеном отправь пустой POST на `/api/v1/radios/1000001/location`. После HTTP 202 проверяй тот же путь методом GET. Повторный GET ничего не передаёт в эфир. Доступна только подтверждённая сессия ARS/TMS вне окна продления. Слишком частый запрос получает 429, неготовая станция 409, отсутствие разрешения или результата 404.
+Send an empty authenticated POST to `/api/v1/radios/1000001/location`. After HTTP 202, GET the same path without transmitting again. The radio must be ARS/TMS ready and outside renewal. A rate limit returns 429, an unavailable session 409 and missing permission or result 404.
 
-Состояния queued, sent и air_ack показывают ход обмена. Только position содержит point с полями latitude и longitude. Время received указывает момент получения ответа шлюзом. Оно не определяет возраст измерения. Ответы gps_unavailable, insufficient_accuracy, unsupported_request, unsupported_report, radio_error и no_position не содержат точки. Тайм-аут 30 секунд, интервал между запросами в одной сессии от минуты. Результат доступен до пяти минут с момента подачи запроса либо до конца сеанса или следующего запроса. Шлюз не записывает эту точку в SQLite, MQTT или APRS-IS. Голосовые координаты обрабатываются отдельно. Автоматический опрос выключен.
+`queued`, `sent` and `air_ack` report progress. Only `position` includes a `point` with `latitude` and `longitude`. The `received` timestamp records when the gateway received the report. It does not indicate the age of the GPS fix. Other outcomes include `gps_unavailable`, `insufficient_accuracy`, `unsupported_request`, `unsupported_report`, `radio_error` and `no_position`.
 
-Межузловая маршрутизация и универсальный IP-доступ в LAN отсутствуют. Node предусмотрен в базе и протоколе, служба принимает только одно подключение хоста.
+The timeout is 30 seconds. Requests must be at least one minute apart within a session. A result expires five minutes after submission, at session end or on the next request, whichever comes first. LRRP points stay out of SQLite, MQTT and APRS-IS. Voice positions follow a separate path. There is no automatic polling.
+
+[architecture]: https://github.com/sinty/P25DataGateway/blob/gh-pages/architecture.md
+[radio-setup]: https://github.com/sinty/P25DataGateway/blob/gh-pages/radio-setup.md
