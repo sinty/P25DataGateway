@@ -38,7 +38,7 @@ flowchart TB
     subgraph clients["Operators and external systems"]
         B["Browser"]
         A["Local applications"]
-        Q["MQTT telemetry broker"]
+        Q["MQTT broker"]
         P["APRS-IS"]
     end
     B <-->|"Separate web panel"| G
@@ -55,6 +55,12 @@ The HAT modulates and demodulates the RF signal. MMDVMHost owns the modem, chann
 
 **Design proposal.** Today the gateway publishes event metadata to `p25data/events` and has no MQTT subscriptions. The proposed interface would let independent processes exchange TMS messages with radios. The existing P25D connection, voice path and built-in APRS integration would stay in place.
 
+### One broker on Pi-Star OS
+
+By default, P25DataGateway and the local services would share Pi-Star's existing Mosquitto broker at `127.0.0.1:1883` without changing its configuration. The gateway would keep publishing telemetry to `p25data/events` and use a configurable prefix, initially `p25data/services/`, for service traffic.
+
+This setup assumes all local MQTT clients are trusted. On a broker that permits anonymous access without topic access controls, any local client could read a service request or submit a reply. Operators who need isolation could point the service connection at a separate broker with authenticated clients and per-topic permissions while leaving telemetry on Pi-Star.
+
 ### A weather request
 
 The operator would select a weather contact on the radio. The gateway would look up the destination in a service address table before routing the text. Only the weather process would need to understand `WX`, select a forecast provider or interpret a city name.
@@ -63,7 +69,7 @@ The operator would select a weather contact on the radio. The gateway would look
 sequenceDiagram
     participant R as Radio
     participant G as P25DataGateway
-    participant B as Application broker
+    participant B as Pi-Star Mosquitto
     participant W as Weather service
     R->>G: TMS to weather contact via MMDVMHost
     G->>B: rx · WX MINSK
@@ -82,7 +88,7 @@ The diagram shows a successful exchange. A broker acknowledgement covers one MQT
 
 ### Service topics and permissions
 
-Each service would have a prefix such as `p25/v1/{node}/services/weather/`. Here `{node}` is the configured hotspot ID. The suffixes below are relative to that prefix. Directions are from the gateway's perspective.
+Each service would have its own topics under the configured prefix. For example, the gateway would send weather commands to `p25data/services/weather/rx` and DX commands to `p25data/services/dx/rx`. The table shows the suffixes under `p25data/services/weather/` from the gateway's perspective.
 
 | Suffix | Publisher | Subscriber | Purpose |
 | --- | --- | --- | --- |
@@ -91,11 +97,11 @@ Each service would have a prefix such as `p25/v1/{node}/services/weather/`. Here
 | `status` | Gateway | Weather | The outcome for a `requestId`, including queue admission, expiry or TMS delivery |
 | `availability` | Weather | Gateway | Service availability, including an offline indication through MQTT Last Will |
 
-The operator would assign a distinct TMS address to each service after testing radio compatibility and checking for conflicts with radio IDs. ID 2 would remain reserved for the gateway. The gateway would derive the sender address from the service's authorised topic and check the destination against the current radio list. Services would have no direct access to the gateway database, general message history or modem.
+The operator would assign a distinct TMS address to each service after testing radio compatibility and checking for conflicts with radio IDs. ID 2 would remain reserved for the gateway. For each `tx` request, the gateway would map the topic to a configured sender address, check the destination against the current radio list and validate the text and expiry before queueing. Services would need no access to the gateway database, general message history or modem.
 
 ### Deployment and failure handling
 
-- **Broker isolation.** On Pi-Star OS, leave the system broker unchanged for telemetry. Use a second local broker with authenticated clients and per-topic permissions for applications. A single broker could serve both roles where equivalent access controls are available. Keep service payloads out of telemetry and logs. Neither broker needs personal radio-to-radio texts or LRRP coordinates.
+- **Message privacy.** Publish only texts addressed to a configured service on its request topic. Keep personal radio-to-radio messages and LRRP coordinates off MQTT. Keep service payloads out of gateway telemetry and logs.
 - **Independent operation.** If the broker or weather process stops, local TMS routing and built-in APRS commands must continue. A weather subscription such as `SUB 08:00` belongs to the weather service. It must remain independent of APRS subscriptions on ID 2.
 - **Restarts and duplicates.** Persist pending work before publishing. Use QoS 1 without retained messages for `rx`, `tx` and `status`. A service must recognise repeated `messageId` values. The gateway must return the existing outcome for a repeated service `requestId` and avoid a second radio transmission.
 - **Offline radios.** Keep the earlier of the service expiry and the gateway queue deadline. Drop stale forecasts before transmission. Recheck access and station identity before sending. A revoked or reassigned ID must not inherit subscriptions or pending bulletins. All replies must fit the TMS limit of 200 UTF-16 code units.
