@@ -7,7 +7,7 @@ P25DataGateway is an experimental Go service for one duplex P25 Phase 1 conventi
 - Recover eligible sessions after a restart. Inspect status through the HTTP API, MQTT events or the optional browser panel.
 - Optionally bridge messages to APRS-IS or request a single LRRP report from an authorised radio.
 
-**[Architecture and sequence diagrams][architecture] · [Interactive P25 packet explorer](https://sinty.github.io/P25DataGateway/) · [APX radio setup and troubleshooting][radio-setup]**
+**[Architecture and sequence diagrams][architecture] · [Proposed MQTT services](#proposed-mqtt-services) · [Interactive P25 packet explorer](https://sinty.github.io/P25DataGateway/) · [APX radio setup and troubleshooting][radio-setup]**
 
 P25Gateway continues to carry voice. P25DataGateway accepts one host connection over the P25D v1 protocol. It does not route traffic between hotspots or provide general IP access to the LAN. The embedded management panel runs separately from the Pi-Star OS dashboard.
 
@@ -147,7 +147,30 @@ The default API base is `http://127.0.0.1:8085/api/v1/`. Send `Authorization: Be
 | `delivered` | The gateway has received a TMS delivery receipt. It cannot tell whether anyone has read the message. |
 | `uncertain` | The connection was lost after transmission started and the outcome is unknown. The gateway does not resend the message automatically. |
 
-With MQTT configured, the gateway publishes events without message text to `p25data/events`. See [registration, retries and delivery states][architecture] for details.
+## MQTT today
+
+The optional `MQTT` setting enables one-way telemetry. The gateway publishes events to `p25data/events` without message text or location coordinates. Events use QoS 0 and can be missed during a disconnect. Use the local HTTP API to check [delivery status](#delivery-status). The gateway currently accepts no commands over MQTT.
+
+## Proposed MQTT services
+
+**This interface is not implemented yet.** A radio operator could send `WX MINSK` to a weather contact and receive the forecast as a normal TMS reply. A developer could add or update that service without rebuilding MMDVMHost or P25DataGateway.
+
+```mermaid
+flowchart TB
+    R["P25 radio"] <-->|"RF"| H["MMDVMHost"]
+    H <-->|"P25D v1"| G["P25DataGateway"]
+    G -->|"Events only"| T["Telemetry broker"]
+    G <-->|"Commands, replies and status"| B["Application broker"]
+    B <--> W["Weather"]
+    B <--> D["DX alerts"]
+    B <--> S["Satellite passes"]
+```
+
+MMDVMHost would continue to handle the radio link. P25DataGateway would map each service address to its own MQTT topics, check permissions and manage the radio delivery queue. For example, under `p25/v1/{node}/services/weather/`, the gateway would publish commands to `rx`, accept replies on `tx` and report delivery on `status`.
+
+Each service would interpret its own commands and store its own subscriptions and schedules. Ordinary radio messages and the existing APRS commands on ID 2 would keep working if the application broker went offline.
+
+On Pi-Star OS, the proposed setup keeps the system broker for telemetry and uses a separate, authenticated broker for applications. Each service would receive only messages addressed to it. Personal radio-to-radio texts and LRRP coordinates would stay off both brokers.
 
 ## APRS-IS
 
