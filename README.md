@@ -155,22 +155,26 @@ The optional `MQTT` setting enables one-way telemetry. The gateway publishes eve
 
 **This interface is not implemented yet.** A radio operator could send `WX MINSK` to a weather contact and receive the forecast as a normal TMS reply. A developer could add or update that service without rebuilding MMDVMHost or P25DataGateway.
 
+On Pi-Star OS, the proposed default is to reuse the existing Mosquitto broker at `127.0.0.1:1883` for both telemetry and local services. This requires no changes to the system broker.
+
 ```mermaid
 flowchart TB
     R["P25 radio"] <-->|"RF"| H["MMDVMHost"]
     H <-->|"P25D v1"| G["P25DataGateway"]
-    G -->|"Events only"| T["Telemetry broker"]
-    G <-->|"Commands, replies and status"| B["Application broker"]
+    H -->|"Host events and APRS data"| B["Pi-Star Mosquitto<br/>127.0.0.1:1883"]
+    G <-->|"Events and TMS service traffic"| B
+    B --> M["Pi-Star MCP"]
+    B --> A["APRSGateway"]
     B <--> W["Weather"]
     B <--> D["DX alerts"]
     B <--> S["Satellite passes"]
 ```
 
-MMDVMHost would continue to handle the radio link. P25DataGateway would map each service address to its own MQTT topics, check permissions and manage the radio delivery queue. For example, under `p25/v1/{node}/services/weather/`, the gateway would publish commands to `rx`, accept replies on `tx` and report delivery on `status`.
+MMDVMHost would continue to handle the radio link. P25DataGateway would keep telemetry on `p25data/events`. Only texts addressed to a configured service would enter MQTT. Under `p25data/services/weather/`, the gateway would publish commands to `rx`, accept replies on `tx` and report delivery on `status`. It would validate every send request and manage the radio queue.
 
-Each service would interpret its own commands and store its own subscriptions and schedules. Ordinary radio messages and the existing APRS commands on ID 2 would keep working if the application broker went offline.
+Each service would interpret its own commands and store its own subscriptions and schedules. Local radio-to-radio messaging and the gateway's built-in APRS commands on ID 2 would remain independent of MQTT.
 
-On Pi-Star OS, the proposed setup keeps the system broker for telemetry and uses a separate, authenticated broker for applications. Each service would receive only messages addressed to it. Personal radio-to-radio texts and LRRP coordinates would stay off both brokers.
+**Trust boundary.** Sharing an anonymous local broker assumes all local clients are trusted. Topic names alone cannot restrict access. The service broker address and topic prefix would be configurable so operators could choose a separate broker with authentication and per-topic permissions when isolation is needed.
 
 ## APRS-IS
 
