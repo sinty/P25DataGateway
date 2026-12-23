@@ -16,7 +16,7 @@ The [MMDVMHost proposal](https://github.com/sinty/MMDVM-Host/compare/0b8f573...d
 
 **Default behaviour.** An empty `FNEIds` list disables packet replies. The external data connection is disabled by default. Existing voice installations can run without the Go service, SQLite or a browser. The fork also has optional built-in test responders. Selecting the external gateway replaces those responders.
 
-[Explore a packet](https://sinty.github.io/P25DataGateway/) · [Set up a radio](radio-setup.md) · [Install the gateway](https://github.com/sinty/P25DataGateway#readme)
+[Proposed MQTT services](#proposed-mqtt-services) · [Explore a packet](https://sinty.github.io/P25DataGateway/) · [Set up a radio](radio-setup.md) · [Install the gateway](https://github.com/sinty/P25DataGateway#readme)
 
 ## Where each part runs
 
@@ -38,18 +38,67 @@ flowchart TB
     subgraph clients["Operators and external systems"]
         B["Browser"]
         A["Local applications"]
-        Q["MQTT broker"]
+        Q["MQTT telemetry broker"]
         P["APRS-IS"]
     end
     B <-->|"Separate web panel"| G
     A <-->|"Local HTTP API"| G
-    G -->|"Events"| Q
+    G -->|"p25data/events · QoS 0"| Q
     G <-->|"Optional public messages"| P
 ```
 
 The HAT modulates and demodulates the RF signal. MMDVMHost owns the modem, channel arbitration and time-sensitive replies. The gateway can queue a message while the radio is away. It cannot key the modem directly. Voice uses the existing `[P25 Network]` path to P25Gateway and shares airtime with packet traffic.
 
 **Pi-Star OS.** At the time of development the gateway interface is separate from the Pi-Star OS dashboard (MCP). The gateway embeds its own English/Russian web server, with a separate address, sign-in and settings. The panel is optional and disabled by default. The [public preview](https://github.com/sinty/P25DataGateway/blob/main/docs/overview-en.png) uses simulated stations. The packet explorer is a static teaching aid with no access to the panel.
+
+## Proposed MQTT services
+
+**Design proposal.** Today the gateway publishes event metadata to `p25data/events` and has no MQTT subscriptions. The proposed interface would let independent processes exchange TMS messages with radios. The existing P25D connection, voice path and built-in APRS integration would stay in place.
+
+### A weather request
+
+The operator would select a weather contact on the radio. The gateway would look up the destination in a service address table before routing the text. Only the weather process would need to understand `WX`, select a forecast provider or interpret a city name.
+
+```mermaid
+sequenceDiagram
+    participant R as Radio
+    participant G as P25DataGateway
+    participant B as Application broker
+    participant W as Weather service
+    R->>G: TMS to weather contact via MMDVMHost
+    G->>B: rx · WX MINSK
+    B->>W: Request with messageId
+    W->>B: tx · Forecast with requestId, replyTo and TTL
+    B->>G: Delivery request
+    G-->>B: status · queued
+    B-->>W: Queue confirmation
+    G->>R: TMS forecast via MMDVMHost
+    R-->>G: TMS delivery receipt
+    G-->>B: status · delivered
+    B-->>W: Delivery confirmation
+```
+
+The diagram shows a successful exchange. A broker acknowledgement covers one MQTT hop. Only a matching receipt from the radio establishes TMS delivery. The host still handles link acknowledgements and retries.
+
+### Service topics and permissions
+
+Each service would have a prefix such as `p25/v1/{node}/services/weather/`. Here `{node}` is the configured hotspot ID. The suffixes below are relative to that prefix. Directions are from the gateway's perspective.
+
+| Suffix | Publisher | Subscriber | Purpose |
+| --- | --- | --- | --- |
+| `rx` | Gateway | Weather | A command addressed to this service, with a stable `messageId`, sender and text |
+| `tx` | Weather | Gateway | A reply or scheduled bulletin with a unique `requestId`, recipient, text and lifetime in seconds. A reply includes the original `messageId` as `replyTo`. |
+| `status` | Gateway | Weather | The outcome for a `requestId`, including queue admission, expiry or TMS delivery |
+| `availability` | Weather | Gateway | Service availability, including an offline indication through MQTT Last Will |
+
+The operator would assign a distinct TMS address to each service after testing radio compatibility and checking for conflicts with radio IDs. ID 2 would remain reserved for the gateway. The gateway would derive the sender address from the service's authorised topic and check the destination against the current radio list. Services would have no direct access to the gateway database, general message history or modem.
+
+### Deployment and failure handling
+
+- **Broker isolation.** On Pi-Star OS, leave the system broker unchanged for telemetry. Use a second local broker with authenticated clients and per-topic permissions for applications. A single broker could serve both roles where equivalent access controls are available. Keep service payloads out of telemetry and logs. Neither broker needs personal radio-to-radio texts or LRRP coordinates.
+- **Independent operation.** If the broker or weather process stops, local TMS routing and built-in APRS commands must continue. A weather subscription such as `SUB 08:00` belongs to the weather service. It must remain independent of APRS subscriptions on ID 2.
+- **Restarts and duplicates.** Persist pending work before publishing. Use QoS 1 without retained messages for `rx`, `tx` and `status`. A service must recognise repeated `messageId` values. The gateway must return the existing outcome for a repeated service `requestId` and avoid a second radio transmission.
+- **Offline radios.** Keep the earlier of the service expiry and the gateway queue deadline. Drop stale forecasts before transmission. Recheck access and station identity before sending. A revoked or reassigned ID must not inherit subscriptions or pending bulletins. All replies must fit the TMS limit of 200 UTF-16 code units.
 
 ## Protocols and boundaries
 
