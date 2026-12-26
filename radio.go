@@ -2,6 +2,7 @@
 package main
 
 import (
+	"database/sql"
 	"fmt"
 	"log"
 	"net"
@@ -10,25 +11,41 @@ import (
 )
 
 type job struct {
-	kind       string
-	data       []byte
-	due        time.Time
-	req        uint32
-	mid        int64
-	seq        byte
-	arsRetried bool
+	fileNext        uint32
+	kind            string
+	data            []byte
+	due             time.Time
+	req             uint32
+	mid             int64
+	seq             byte
+	arsRetried      bool
+	refreshDeadline time.Time
 }
 type radio struct {
 	id, sid, ip                  uint32
 	ars, ready                   bool
+	arsProbe                     bool
 	recovering, resumed          bool
 	alias                        bool
 	refreshing                   bool
+	mailProbe                    bool
+	lastTMS, nextMailProbe       time.Time
+	rejected                     *job
 	probes                       int
 	probeUntil, checkAt, expires time.Time
 	jobs                         []job
 	pending, waiting             *job
 	location                     *locationQuery
+	locationCooldown             time.Time
+	terminalSeen                 map[uint32]time.Time
+	terminalReceived             uint64
+	terminalBehindLocation       uint64
+	terminalDuringLocationTX     uint64
+	terminalExpired              uint64
+	terminalSuperseded           uint64
+	terminalEcho                 string
+	terminalRxMS, terminalTxMS   int64
+	transfer                     *terminalTransfer
 }
 
 func (g *gateway) serve(c net.Conn) {
@@ -52,6 +69,10 @@ func (g *gateway) serve(c net.Conn) {
 			g.release(p)
 		}
 		g.connected = false
+		g.queryTarget = 0
+		if g.query.pending() {
+			g.query.state = "disconnected"
+		}
 		g.pool = nil
 		g.host = nil
 		g.event("link", 0, 0, "down")
@@ -80,6 +101,7 @@ func (g *gateway) send(f frame) bool {
 	return true
 }
 func (g *gateway) release(p *radio) {
+	g.interruptTrack(p.id)
 	if p.pending != nil {
 		g.mark(p.pending.mid, p.id, "uncertain")
 	}
@@ -173,6 +195,13 @@ func (g *gateway) handle(f frame) {
 		}
 		g.connected = true
 		g.event("link", 0, 0, "up")
+		if g.skipFirstRestore {
+			g.skipFirstRestore = false
+			for id := range g.calls {
+				g.forget(id)
+			}
+			return
+		}
 		if f.flags == 1 {
 			g.recoverSessions()
 		} else {
@@ -186,15 +215,28 @@ func (g *gateway) handle(f frame) {
 		}
 		return
 	}
+	if f.op == statusQuery {
+		g.handleStatusQuery(f, time.Now())
+		return
+	}
 	if g.calls[f.id] == "" {
 		return
 	}
 	now := time.Now()
+	if f.op == radioStatus {
+		if g.connected && (g.pool == nil || g.pool.address[f.id] != 0) {
+			if err := g.receiveStatus(f, now); err != nil {
+				log.Printf("cannot store radio status for %d", f.id)
+			}
+		}
+		return
+	}
 	if f.op == pos && len(f.data) == 6 {
+		// In Motorola embedded GPS the high bit contributes -90° or -180°.
 		coord := func(b []byte, k float64) float64 {
 			v := float64(uint32(b[0]&127)<<16|uint32(b[1])<<8|uint32(b[2])) * k / 8388607
 			if b[0]&128 != 0 {
-				return -v
+				return v - k
 			}
 			return v
 		}
@@ -241,9 +283,11 @@ func (g *gateway) handle(f frame) {
 		if state != 0 || !g.validLease(f.id, f.ip, alias) {
 			return
 		}
+		g.interruptTrack(p.id)
 		p.location = nil
 		p.ip = f.ip
 		p.alias = alias
+		p.arsProbe = false
 		return
 	}
 	if f.ip != p.ip {
@@ -258,12 +302,37 @@ func (g *gateway) handle(f frame) {
 			return
 		}
 		p.pending = nil
+		if p.arsProbe && j.kind == "probe" && f.flags != 2 && f.flags != 6 {
+			// A busy or older host might never have transmitted this probe.
+			p.arsProbe = false
+			p.probeUntil = time.Time{}
+			g.event("radio", p.id, 0, "ars_probe_rejected")
+			return
+		}
+		if j.kind == "terminal" {
+			// A radio ACK is never a receipt from the PAN client.
+			switch f.flags {
+			case 2:
+				p.terminalEcho = "air_ack"
+			case 4:
+				p.terminalEcho = "busy"
+			case 6:
+				p.terminalEcho = "timeout"
+			default:
+				p.terminalEcho = "rejected"
+			}
+			return
+		}
 		if j.kind == "location" {
 			if q := p.location; q != nil && q.State == "sent" {
 				switch f.flags {
 				case 2:
 					q.State = "air_ack"
 				case 4:
+					if q.scheduled {
+						q.State = "busy"
+						return
+					}
 					q.State = "queued"
 					p.checkAt = now.Add(time.Second)
 				case 6: // A late correlated report may still arrive.
@@ -285,6 +354,10 @@ func (g *gateway) handle(f frame) {
 				j.due = now.Add(20 * time.Second)
 				p.waiting = j
 			}
+		case 3:
+			if j.kind == "text" {
+				g.retryRejected(p, j, now)
+			}
 		case 4:
 			if j.kind == "probe" {
 				p.probeUntil = time.Time{}
@@ -298,6 +371,14 @@ func (g *gateway) handle(f frame) {
 				p.jobs = append([]job{*j}, p.jobs...)
 			}
 		case 6: // The host timed out waiting for the radio ACK.
+			if j.kind == "text" {
+				// Keep the receipt window open even if the link ACK was lost.
+				p.lastTMS = time.Time{}
+				j.due = now.Add(20 * time.Second)
+				p.waiting = j
+				g.mark(j.mid, p.id, "uncertain")
+				return
+			}
 			if j.kind != "ars" {
 				g.mark(j.mid, p.id, "failed")
 				return
@@ -309,6 +390,14 @@ func (g *gateway) handle(f frame) {
 			}
 			if j.arsRetried {
 				g.event("radio", p.id, 0, "ars_timeout")
+				// No third ARS reply. An existing verified Motorola peer may
+				// still have received one of the first two and lost both ACKs.
+				if now.Add(2800*time.Millisecond).Before(j.refreshDeadline) && now.Before(p.expires) {
+					p.arsProbe = true
+					p.probe()
+					p.jobs[0].refreshDeadline = j.refreshDeadline
+					g.event("radio", p.id, 0, "ars_probe")
+				}
 				return
 			}
 			j.arsRetried = true
@@ -324,11 +413,20 @@ func (g *gateway) handle(f frame) {
 		return
 	}
 	dst, port, b := decodeIP(f.data, p.ip)
+	if port == terminalPort {
+		if dst == serverIP && f.req == 0 && f.flags == 0 {
+			g.terminalCounter(p, b, now)
+		}
+		return
+	}
 	if port == locationPort && dst == serverIP {
 		g.locationReport(p, b, now)
 		return
 	}
 	if !p.recovering && port == arsPort && dst == serverIP && validARS(b, p.id) {
+		refresh := p.alias && p.ars && p.ready && !p.lastTMS.IsZero()
+		p.arsProbe = false
+		g.interruptTrack(p.id)
 		p.location = nil
 		g.forget(p.id)
 		p.probes = 0
@@ -338,26 +436,45 @@ func (g *gateway) handle(f frame) {
 		}
 		p.ready = false
 		p.refreshing = false
+		p.mailProbe = false
+		p.lastTMS = time.Time{}
 		p.ars = false
 		p.jobs = nil
 		p.probeUntil = time.Time{}
 		p.push("ars", []byte{0, 2, 0xbf, 1}, 1100*time.Millisecond)
+		if refresh {
+			p.jobs[0].refreshDeadline = now.Add(45 * time.Second)
+		}
 		return
 	}
-	if port != tmsPort || (!p.ars && !p.recovering) {
+	if port != tmsPort || (!p.ars && !p.recovering && !p.arsProbe) {
 		return
 	}
 	if dst == serverIP && len(b) == 4 && be.Uint16(b) == 2 && b[2]&31 == 31 && b[3] == 0 && now.Before(p.probeUntil) && (!p.ready || p.refreshing) {
+		if p.arsProbe && (!now.Before(p.expires) || !p.alias || f.flags != 0 ||
+			(f.req != 0 && (f.req != 3600000 || p.expires.Sub(now) > time.Minute))) {
+			return
+		}
 		if p.pending != nil && p.pending.kind == "probe" {
 			g.finishPending(p)
 		}
 		p.probeUntil = time.Time{}
+		p.confirmedTMS(now)
+		if p.arsProbe {
+			p.arsProbe = false
+			p.ars = true
+			g.event("radio", p.id, 0, "ars_verified_tms")
+		}
 		if f.req == 3600000 {
 			p.expires = now.Add(time.Hour)
 			g.event("radio", p.id, 0, "renewed")
 		}
 		if p.refreshing {
 			p.refreshing = false
+			if p.mailProbe {
+				p.mailProbe = false
+				p.checkAt = now.Add(2800 * time.Millisecond)
+			}
 			g.remember(p)
 			return
 		}
@@ -381,13 +498,25 @@ func (g *gateway) handle(f frame) {
 	if dst == serverIP && len(b) == 5 && be.Uint16(b) == 3 && (b[2] == 0xbf || b[2] == 0x9f) && b[3] == 0 {
 		j := p.waiting
 		if j != nil && b[4] == j.seq {
+			p.confirmedTMS(now)
 			g.mark(j.mid, p.id, "delivered")
 			p.waiting = nil
 			p.checkAt = now.Add(2800 * time.Millisecond)
 		} else if p.pending != nil && p.pending.mid != 0 && b[4] == p.pending.seq {
+			p.confirmedTMS(now)
 			g.mark(p.pending.mid, p.id, "delivered")
 			g.finishPending(p)
 			p.checkAt = now.Add(2800 * time.Millisecond)
+		} else if j := p.rejected; j != nil && j.seq == b[4] {
+			// A receipt that raced the negative response cancels the queued retry.
+			r, err := g.db.Exec("UPDATE messages SET status='delivered' WHERE node=? AND destination=? AND id=? AND status='queued' AND retry_seq=?", g.c.Node, p.id, j.mid, j.seq)
+			if err == nil {
+				if n, _ := r.RowsAffected(); n == 1 {
+					p.confirmedTMS(now)
+					g.event("message", p.id, j.mid, "delivered")
+				}
+			}
+			p.rejected = nil
 		}
 		return
 	}
@@ -409,6 +538,7 @@ func (g *gateway) handle(f frame) {
 		}
 	}
 	// Scope duplicates to a session and compare the actual decoded message.
+	p.confirmedTMS(now)
 	stamp := fmt.Sprintf("rf/%d/%d/%d/%d/%s", p.sid, p.id, target, seq, s)
 	var one int
 	repeat := g.db.QueryRow("SELECT 1 FROM seen WHERE node=? AND stamp=? AND created>?", g.c.Node, stamp, now.Unix()-30).Scan(&one) == nil
@@ -473,12 +603,19 @@ func (g *gateway) dispatch(p *radio, now time.Time) {
 	}
 	if p.pending != nil {
 		if now.After(p.pending.due) {
+			if p.pending.kind == "terminal" {
+				p.terminalEcho = "timeout"
+			}
+			if p.pending.mid != 0 {
+				p.lastTMS = time.Time{}
+			}
 			g.mark(p.pending.mid, p.id, "uncertain")
 			p.pending = nil
 		}
 		return
 	}
 	if p.waiting != nil && now.After(p.waiting.due) {
+		p.lastTMS = time.Time{}
 		g.mark(p.waiting.mid, p.id, "unconfirmed")
 		p.waiting = nil
 	}
@@ -489,10 +626,17 @@ func (g *gateway) dispatch(p *radio, now time.Time) {
 	}
 	if (!p.ready || p.refreshing) && !p.probeUntil.IsZero() && now.After(p.probeUntil) {
 		p.probeUntil = time.Time{}
-		if p.probes < 2 {
+		if p.arsProbe {
+			p.arsProbe = false
+			g.event("radio", p.id, 0, "ars_probe_timeout")
+		} else if p.probes < 2 {
 			p.probe()
 		} else {
 			g.event("radio", p.id, 0, "no_tms_response")
+			if p.mailProbe {
+				p.mailProbe, p.refreshing = false, false
+				p.nextMailProbe = now.Add(mailProbeBackoff)
+			}
 		}
 	}
 	var j job
@@ -501,7 +645,22 @@ func (g *gateway) dispatch(p *radio, now time.Time) {
 			return
 		}
 		j = p.jobs[0]
+		if j.kind == "probe" && !j.refreshDeadline.IsZero() && (!p.arsProbe || !now.Before(j.refreshDeadline)) {
+			p.jobs = p.jobs[1:]
+			p.arsProbe = false
+			g.event("radio", p.id, 0, "ars_probe_expired")
+			return
+		}
+		if j.kind == "terminal" && g.c.TerminalAck && now.Sub(j.due) < 5*time.Second &&
+			p.location != nil && (p.location.State == "sent" || p.location.State == "air_ack") {
+			return
+		}
 		p.jobs = p.jobs[1:]
+		if j.kind == "terminal" && (!g.canEchoTerminal(p, now) || now.Sub(j.due) >= 5*time.Second) {
+			p.terminalEcho = "expired"
+			p.terminalExpired++
+			return
+		}
 	} else if q := p.location; q != nil && q.State == "queued" && p.ready && p.ars && !p.recovering && !p.refreshing &&
 		p.waiting == nil && !now.Before(p.checkAt) {
 		j.kind = "location"
@@ -514,19 +673,43 @@ func (g *gateway) dispatch(p *radio, now time.Time) {
 		p.checkAt = now.Add(time.Second)
 		var src uint32
 		var s string
-		err := g.db.QueryRow("SELECT id,source,text FROM messages WHERE node=? AND destination=? AND status='queued' ORDER BY id LIMIT 1", g.c.Node, p.id).Scan(&j.mid, &src, &s)
-		if err != nil {
+		var retry sql.NullByte
+		cutoff := now.Unix() - int64(g.panel.settings.QueueHours)*3600
+		err := g.db.QueryRow("SELECT id,source,text,retry_seq FROM messages WHERE node=? AND destination=? AND status='queued' AND created>=? AND created<=? ORDER BY id LIMIT 1", g.c.Node, p.id, cutoff, now.Unix()).Scan(&j.mid, &src, &s, &retry)
+		if err == sql.ErrNoRows {
+			q := g.dueLocation(p, now)
+			if q == nil {
+				return
+			}
+			j.kind, j.data, q.State = "location", q.request(), "sent"
+		} else if err != nil {
 			return
+		} else {
+			if p.lastTMS.IsZero() || now.Sub(p.lastTMS) >= mailFreshness {
+				if !now.Before(p.nextMailProbe) {
+					p.refreshing, p.mailProbe = true, true
+					p.probes = 0
+					p.probe()
+				}
+				return
+			}
+			if retry.Valid {
+				g.seq = retry.Byte
+			} else {
+				g.seq = (g.seq + 1) & 31
+			}
+			j.kind = "text"
+			j.seq = g.seq
+			j.data = encodeText(src, j.seq, s)
+			if j.data == nil {
+				g.mark(j.mid, p.id, "invalid")
+				return
+			}
+			if !g.claimMail(j.mid, p.id, cutoff) {
+				return
+			}
+			p.rejected = nil
 		}
-		g.seq = (g.seq + 1) & 31
-		j.kind = "text"
-		j.seq = g.seq
-		j.data = encodeText(src, j.seq, s)
-		if j.data == nil {
-			g.mark(j.mid, p.id, "invalid")
-			return
-		}
-		g.mark(j.mid, p.id, "sending")
 	}
 	g.request++
 	j.req = g.request
@@ -534,7 +717,12 @@ func (g *gateway) dispatch(p *radio, now time.Time) {
 	port := uint16(tmsPort)
 	if j.kind == "ars" {
 		port = arsPort
+	} else if j.kind == "terminal" {
+		port = terminalPort
+		p.terminalEcho = "sent"
+		p.terminalTxMS = time.Now().UnixMilli()
 	} else if j.kind == "location" {
+		g.startTrackRequest(p.id, p.location.token)
 		port = locationPort
 	}
 	if j.kind == "probe" {
@@ -542,6 +730,9 @@ func (g *gateway) dispatch(p *radio, now time.Time) {
 		p.probeUntil = now.Add(16 * time.Second)
 	}
 	if !g.send(frame{op: tx, id: p.id, sid: p.sid, req: j.req, ip: p.ip, data: packet(serverIP, p.ip, port, uint16(g.request), j.data)}) {
+		if j.kind == "terminal" {
+			p.terminalEcho = "uncertain"
+		}
 		g.mark(j.mid, p.id, "uncertain")
 		return
 	}
@@ -549,9 +740,13 @@ func (g *gateway) dispatch(p *radio, now time.Time) {
 }
 func (g *gateway) run() {
 	ticks := time.NewTicker(100 * time.Millisecond)
-	var last, clean time.Time
+	var last, clean, trackCheck time.Time
 	for now := range ticks.C {
 		g.Lock()
+		if now.Sub(trackCheck) >= time.Second {
+			g.pruneTracks(now)
+			trackCheck = now
+		}
 		if now.Sub(clean) > time.Minute {
 			g.db.Exec("DELETE FROM registrations WHERE expires_ms<=?", now.UnixMilli())
 			g.db.Exec("DELETE FROM seen WHERE created<?", now.Unix()-86400)

@@ -44,7 +44,7 @@ func loginUI(t *testing.T, p *webPanel) string {
 }
 func TestWebAuthentication(t *testing.T) {
 	p := panelFixture(t)
-	for _, path := range []string{"/", "/app.css", "/locales.js", "/app.js"} {
+	for _, path := range []string{"/", "/app.css", "/locales.js", "/map.js", "/app.js"} {
 		if b := requestUI(t, p, "", "GET", path, "", 200); b == "" || strings.Contains(b, p.key) || strings.Contains(b, p.g.c.Token) {
 			t.Fatal("invalid assets")
 		}

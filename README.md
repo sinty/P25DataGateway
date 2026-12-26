@@ -5,7 +5,7 @@ P25DataGateway is an experimental Go service for one duplex P25 Phase 1 conventi
 - Use the [MMDVMHost data/p25 branch](https://github.com/sinty/MMDVM-Host/tree/data/p25) for radio registration and selective retransmission of missing blocks. The gateway checks Automatic Registration Service (ARS) and Text Messaging Service (TMS) readiness.
 - Exchange texts, route messages locally and queue offline delivery in SQLite. Track radio acknowledgements and TMS receipts separately.
 - Recover eligible sessions after a restart. Inspect status through the HTTP API, MQTT events or the optional browser panel.
-- Optionally bridge messages to APRS-IS or request a single LRRP report from an authorised radio.
+- Optionally bridge messages to APRS-IS or request one-time or periodic LRRP reports from an authorised radio.
 
 **[Architecture and sequence diagrams][architecture] · [Proposed MQTT services](#proposed-mqtt-services) · [Interactive P25 packet explorer](https://sinty.github.io/P25DataGateway/) · [APX radio setup and troubleshooting][radio-setup]**
 
@@ -135,7 +135,28 @@ The default API base is `http://127.0.0.1:8085/api/v1/`. Send `Authorization: Be
 | `GET messages` or `GET messages/1` | Up to 100 recent records or one by number |
 | `POST` or `GET radios/1000001/location` | Request one report with an empty POST or read its latest status |
 | `GET positions` | Latest positions from P25 voice frames |
+| `GET radios/1000001/statuses` | Up to 100 conventional status receptions, newest first |
+| `POST radios/1000001/status-query` | Submit one conventional status query with an empty body. HTTP 202 means the gateway submitted it to the host. |
+| `GET radios/1000001/status-query` | Read support, request time, state, cooldown and any returned code. This never transmits. |
+| `GET status-labels` | Display names keyed by decimal status code, shared by radios on this node |
+| `PUT status-labels` | Set a name with `{"Code":1,"Label":"Available","Previous":""}`. Supply the current name in `Previous` when editing. An empty `Label` removes the name. |
 | `PUT` or `DELETE radios/1000001/subscriptions/SELF` | Enable or disable personal delivery without a body. Replace SELF with a configured group for group subscriptions. |
+
+### Conventional radio status
+
+Use a host with P25D operation 15 and set `FNEStatusTarget` under `[P25]` to the decimal dispatch address programmed in the radio. Keep the sender in the host and gateway access lists. Reception works without an IP registration. The host can acknowledge a status while the gateway is disconnected. Events missed during a disconnect are not replayed.
+
+The **Radios** page shows the latest report and its history. Each record includes `Time` (Unix milliseconds at reception), `Code` (user status), `Unit` (unit status), `Target` (dispatch address), `ACKQueued` and the current `Label`. A queued ACK only describes the host queue. The radio display confirms reception. Adjacent identical reports up to eight seconds apart are grouped for display. **All frames** shows each reception, including possible repeat presses.
+
+Codes range from 0 to 255. Names are limited to 14 characters and apply to the entire history. Editing a name leaves the radio configuration unchanged. HTTP 409 means another editor changed that name. Reload the names before saving again.
+
+### Requesting a status
+
+On **Radios**, select the destination in **Status history**, choose **Request status** and confirm. The host must advertise P25D operation 16 after its snapshot. The radio must be configured to answer status requests on its conventional system. No IP registration is required. There is one attempt per confirmation, with a 16-second interval across the node. HTTP 409 indicates an unavailable host or conflicting radio activity, and 429 indicates the cooldown.
+
+The latest query starts in `submitted`. A host queue entry changes it to `queued`. Only a matching Status Query Response can produce `answered` and a `Code`, including zero. The host accepts a reply for eight seconds and the gateway allows ten seconds including communication overhead. Other outcomes are `busy`, `rejected`, `timeout`, `disconnected` and `storage_error`. A timeout leaves the last known status intact. No automatic retry occurs.
+
+In the history, `Queried=true` identifies a reply. This frame requires no status update ACK. A manual Status Update received during the wait is stored separately and does not complete the query.
 
 ### Delivery status
 
@@ -145,7 +166,16 @@ The default API base is `http://127.0.0.1:8085/api/v1/`. Send `Authorization: Be
 | `sending` | Transmission has started. |
 | `air_ack` | The radio has acknowledged the packet over the air. |
 | `delivered` | The gateway has received a TMS delivery receipt. It cannot tell whether anyone has read the message. |
-| `uncertain` | The connection was lost after transmission started and the outcome is unknown. The gateway does not resend the message automatically. |
+| `uncertain` | Transmission started but its outcome is unknown. The gateway never automatically replays it. |
+| `unconfirmed` | The TMS receipt window elapsed. The radio may have received the message. |
+| `failed` | The host rejected the request or the radio rejected the retry. |
+| `expired` | The queued message reached the configured lifetime without being sent. |
+
+After two minutes without a verified TMS response or valid incoming TMS traffic, the gateway checks the radio before taking a text out of the queue. A link ACK alone cannot release the text. After two unanswered probes the gateway waits a minute before another mail check. The original queue lifetime still applies.
+
+A matching radio NACK allows one retry after checking availability. SQLite keeps the same message row and TMS sequence in `retry_seq`. A matching receipt while the retry is queued cancels that retry. A missing link ACK starts a 20-second wait for a TMS receipt. An ambiguous timeout never triggers an automatic resend. A busy host can defer a packet before any transmission.
+
+On startup, a stored expiry more than one hour in the future indicates a clock inconsistency. The gateway waits up to 120 seconds for the clock to catch up before listening for the first host snapshot. If the clock is still inconsistent, it skips saved registrations. A valid restore always requires a fresh TMS response.
 
 ## MQTT today
 
@@ -203,7 +233,39 @@ On Pi-Star with OpenRC, an existing profile can be selected with `export P25_APR
 
 Outbound messaging requires a personal subscription, `APRS.Transmit`, `APRS_IS_PASSCODE` and a [verified login](https://www.aprs-is.net/Connecting.aspx). The gateway limits each ID to four messages per minute and 1–67 printable ASCII characters excluding `|`, `~` and `{`. See [APRS101](https://www.aprs.org/doc/APRS101.PDF#page=81). Public transmission was outside the test scope.
 
-## One-time location request
+## Optional PAN counter test
+
+Disabled by default. A compatible host can accept a synthetic sample from one external terminal behind a registered radio. For a synthetic example, set `FNETerminal=1000001@172.20.56.23` in the host P25 section and add `"Terminal": {"1000001":"N0AAA-7"}` at the gateway configuration root. Use the actual DHCP client address and authorised callsign-SSID. The host checks both UDP ports (51025), destination (10.0.0.2), registration, ARS and Motorola RF alias before translating the source to the reserved IP. This feature opens no UDP socket.
+
+Start each sample with a distinct four-byte big-endian counter. Send those four bytes alone or use a total payload length of 16 to 416 bytes in 16-byte steps. For each zero-based index `i >= 4`, set `b[i] = (73*i + b[i%4]) mod 256`. Both ends check the pattern. The size limit applies to this diagnostic format. Radio delivery depends on the equipment and link.
+
+Check `terminalReceived` on the authenticated radio endpoint. A link ACK can precede application checks. Each session counts a given counter once per 30 seconds, with room for 32 distinct counters in that window. Excess samples are dropped. Disconnecting or replacing the session clears the count. The values stay in memory and are excluded from telemetry and logs.
+
+For a round-trip test only, set the separate root option `"TerminalEcho": true` with a host supporting replies. The gateway queues an exact copy for a ready, idle radio outside renewal. It waits 1.5 seconds and drops stale jobs. The host checks the most recent counter, length, pattern and eight-second window before addressing the reply to the configured PAN client. No automatic application retries. `terminalEcho` reports the latest echo job. An `air_ack` confirms only the radio hop. Check the source, port and returned bytes at the client to confirm end-to-end delivery. Leave echo off for receive-only operation.
+
+With echo enabled, the authenticated radio endpoint exposes Unix timestamps in milliseconds. Use `terminalClockMS` to estimate the clock offset. For the latest accepted sample, `terminalRxMS` records receipt and `terminalTxMS` records the start of reply submission to the host (zero until submission). Their difference includes the intentional delay. Measure the full round trip on the client with a monotonic clock.
+
+### Short receipts and one approved file
+
+For four-byte application receipts, set `"TerminalAck": true` **instead of** `TerminalEcho`. Enabling both disables replies. The gateway returns only the initial four-byte token, with the same timing fields and lease checks. A short receipt can wait behind a location request until its original deadline. A busy channel, expiry or missing receipt may require a new token.
+
+File reception requires all of the following additional settings.
+
+- Append `/file` to the host binding, for example `FNETerminal=1000001@172.20.56.23/file`.
+- Enable short receipts and set `TerminalFile` to a new absolute destination in a dedicated directory writable by the gateway. The filesystem must support hard links. Set `TerminalSHA256` to the expected lowercase hexadecimal digest. Use a single authorized terminal and a distinct destination per transfer.
+- Keep the data non-sensitive. The transfer protocol provides no confidentiality. Neither the destination path nor configuration is provided by the sender over RF.
+
+Each UDP payload is 352 bytes. In network byte order it carries a fresh 32-bit transaction token, eight ASCII bytes `P25F0001`, a 32-bit file size (1–1048576), an 8-bit rotation count, a zero-based 24-bit block index, the 32-byte SHA-256 digest and up to 300 bytes padded with zeroes to 300. A rotation count of zero preserves the original framing. With a compatible sender, a retry can rotate the padded 300-byte body left by the indicated number of bytes. The receiver reverses this before checking padding, duplicates and the digest.
+
+With `P25F0001` the gateway acknowledges the next sequential block or an exact duplicate of an accepted block.
+
+With `P25F0002` the receiver collects up to four blocks in any order within the current group. Replace the 24-bit index with a one-byte receipt request (0 or 1) and a 16-bit block index. Use a fresh token with the low four bits clear. Set the request on the last packet of a batch. The reply copies the upper 28 bits and sets bit `index % 4` for each accepted block in the group. Resend missing blocks only. If the reply is lost, repeat the requesting block with a fresh token. Groups start at multiples of four. Unused bits in the last group stay clear.
+
+Use a new token on retry. The last complete receipt requires a matching digest and successful publication. An existing destination is never replaced. Intermediate receipts cover volatile data held in the current radio session. Resume within two minutes or restart at block zero. If the last receipt is lost, check the destination before starting again.
+
+When a valid next block arrives before the previous file receipt has a radio ACK, the gateway sends a correlated P25D FINISH for that receipt only. This releases the previous transaction without synthesizing a radio ACK. The authenticated radio endpoint exposes session counts with `TerminalAck` enabled. `terminalBehindLocation` counts receipts queued during a location query, including the subset `terminalDuringLocationTX` while the transmission was still pending. `terminalExpired` counts all expired terminal reply jobs. `terminalSuperseded` counts file receipts retired by the next sequential block.
+
+## Location requests
 
 LRRP defaults to off. For an authorised radio, add a matching root-level entry such as `"LRRP": {"1000001":"N0AAA-7"}`. The ID and current callsign-SSID must match. APRS-IS is independent. The host must support a Motorola immediate request on UDP 4001. Clear radio traffic can be received by others.
 
@@ -211,7 +273,21 @@ Send an empty authenticated POST to `/api/v1/radios/1000001/location`. After HTT
 
 `queued`, `sent` and `air_ack` report progress. Only `position` includes a `point` with `latitude` and `longitude`. The `received` timestamp records when the gateway received the report. It does not indicate the age of the GPS fix. Other outcomes include `gps_unavailable`, `insufficient_accuracy`, `unsupported_request`, `unsupported_report`, `radio_error` and `no_position`.
 
-The timeout is 30 seconds. Requests must be at least one minute apart within a session. A result expires five minutes after submission, at session end or on the next request, whichever comes first. LRRP points stay out of SQLite, MQTT and APRS-IS. Voice positions follow a separate path. There is no automatic polling.
+The timeout is 30 seconds. Requests must be at least one minute apart within a session. The single-report endpoint expires a result five minutes after submission, at session end or on the next request, whichever comes first. LRRP points stay out of SQLite, MQTT and APRS-IS. Voice positions follow a separate path.
+
+### Scheduled polling
+
+Polling is off by default. In Radios, open the radio details and select GPS polling. Choose 1–1440 minutes or turn the switch off. The first request becomes eligible after five seconds. The radio must have an active ARS and TMS session with at least 90 seconds left. TMS traffic, registration and pending status queries have priority. Missed intervals do not accumulate. A busy host skips the current attempt. The global location block pauses all schedules until unblocked.
+
+Use `GET /api/v1/radios/{id}/location-schedule` for `Minutes`, `Next` (Unix seconds), `Paused`, and the current LRRP `State` and `Received` time without coordinates. Use PUT on the same endpoint with `{"Minutes":5,"Previous":0}` to start from off or `{"Minutes":0,"Previous":5}` to stop. Supply the previous interval from GET. A stale change returns 409. Disabling stops future polls. A request already transmitted may still receive a reply.
+
+SQLite stores only the schedule, next deadline and station identity in `location_polls`. A restart preserves the schedule. Removing LRRP permission or changing the callsign-SSID invalidates it. Polling runs independently of the web panel.
+
+### Map and tracks
+
+With the web panel enabled, the gateway holds up to 64 LRRP fixes per authorised radio from the last 60 minutes in memory, even with no browser connected. A gateway restart, a global GPS block or loss of authorisation clears the affected tracks. This is separate from the single-report endpoint. Only an authenticated panel session can read `GET /panel/tracks`. Track samples are excluded from the overview, database, logs, MQTT and APRS-IS.
+
+Open Map for all radios or select a radio below the map. Select a point to see its receipt time. Gaps separate missing reports. A grey marker indicates a stale position or an unavailable radio or GPS fix. The grid works offline. Enabling the optional OpenStreetMap layer sends visible tile requests from the browser according to the [tile usage policy](https://operations.osmfoundation.org/policies/tiles/). The tile provider can infer the viewed area and sees the browser IP and panel origin. Leaving Map turns off this layer.
 
 [architecture]: https://github.com/sinty/P25DataGateway/blob/gh-pages/architecture.md
 [radio-setup]: https://github.com/sinty/P25DataGateway/blob/gh-pages/radio-setup.md

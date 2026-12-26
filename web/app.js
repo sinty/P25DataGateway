@@ -74,7 +74,7 @@ function translateLabels(){
  });
  $('#key').placeholder=t('keyHint');
  $('nav').setAttribute('aria-label',t('nav'));
- routes={home:[t('home'),'grid'],radios:[t('radios'),'radio'],messages:[t('messages'),'mail'],aprs:['APRS-IS','net'],events:[t('events'),'log'],settings:[t('settings'),'prefs']};
+ routes={home:[t('home'),'grid'],radios:[t('radios'),'radio'],map:[t('map'),'pin'],messages:[t('messages'),'mail'],aprs:['APRS-IS','net'],events:[t('events'),'log'],settings:[t('settings'),'prefs']};
 $('nav').innerHTML=Object.entries(routes).map(([k,[t,i]])=>'<a href="#'+k+'">'+icon(i)+t+'</a>').join('');
  states=Object.fromEntries([
   'queued', 'sending', 'air_ack', 'delivered', 'received',
@@ -83,7 +83,7 @@ $('nav').innerHTML=Object.entries(routes).map(([k,[t,i]])=>'<a href="#'+k+'">'+i
   'tms', 'ars', 'offline', 'restored', 'checking', 'restore_requested',
   'renewed', 'up', 'down', 'saved', 'updated', 'no_tms_response',
   'ars_retry', 'ars_timeout', 'insufficient_accuracy', 'gps_unavailable', 'unsupported_request', 'unsupported_report',
-  'radio_error', 'no_position', 'timeout', 'position', 'sent', 'rejected',
+  'radio_error', 'no_position', 'timeout', 'position', 'sent', 'rejected', 'busy',
  ].map(key=>[key,t(key)]));
  origins={api:t('gateway'),service:t('service'),welcome:t('welcome'),radio:t('radio'),echo:t('echo'),'aprs-status':t('aprsStatus'),'aprs-in':t('aprsIn'),'aprs-out':t('aprsOut')};
  kinds={radio:'P25',message:'TMS',link:t('host'),lrrp:'LRRP',settings:t('panel'),position:'GPS'};
@@ -100,7 +100,10 @@ const empty=s=>'<div class="empty">'+esc(s)+'</div>';
 const station=id=>data.stations.find(s=>s.ID===Number(id));
 const link=(k)=>'<a class="btn flat" href="#'+k+'">'+t('viewAll')+' '+icon('right')+'</a>';
 function notice(s){clearTimeout(noticeTimer);$('#notice').textContent=s;$('#notice').hidden=false;noticeTimer=setTimeout(()=>$('#notice').hidden=true,4200)}
+let statusRadio=0, statusFrames=null, statusLabels={}, rawFrames=false;
 function clearSession(msg=''){
+ radioMap.reset();
+ statusRadio=0;statusFrames=null;statusLabels={};rawFrames=false;
  token='';sessionStorage.removeItem('p25session');data=mail=null;dirty=false;page='';$('#modal').close();$('#inside').replaceChildren();$('#content').replaceChildren();$('#node').replaceChildren();
  $('#login').hidden=false;$('#shell').hidden=true;$('#loginError').textContent=msg;$('#key').value='';$('#key').focus();$('#notice').hidden=true;
 }
@@ -116,6 +119,9 @@ async function call(path,method='GET',body){
  if(!r.ok){
   if(r.status===401 && path!=='login')clearSession(t('signInAgain'));
   const msg={400:t('invalidInput'),401:t('badKey'),403:t('badAddress'),404:t('unavailable'),409:path==='settings'?t('staleSettings'):t('notReady'),429:t('rateLimit'),503:t('serviceDown')};
+  if(r.status===409&&path==='status-labels')msg[409]=t('stsConflict');
+  if(r.status===409&&path.endsWith('/status-query'))msg[409]=t('stsQueryUnavailable');
+  if(r.status===409&&path.endsWith('/location-schedule'))msg[409]=t('gpsConflict');
   throw Object.assign(Error(msg[r.status]||t('serverError')+' '+r.status),{status:r.status});
  }
  return r.status===204?null:r.json()
@@ -124,6 +130,60 @@ function events(max=100){
  const list=(data.events||[]).slice(0,max);
  return list.map(e=>'<div class="event"><time>'+time(e.When)+'</time><i class="dot '+tone(e.State)+'"></i><div>'+esc(kinds[e.Kind]||e.Kind)+(e.Message?' '+t('number')+e.Message:'')+' · '+esc(states[e.State]||e.State)+'</div><span class="mono">'+esc(station(e.Radio)?.Callsign||(e.Radio===2?t('system'):e.Radio||''))+'</span></div>').join('')||empty(t('noEvents'));
 }
+function statusName(s){
+ return s.Label ? esc(s.Label)+' · '+s.Code : 'STATUS '+s.Code;
+}
+function statusTimeline(){
+ if(!statusFrames)return empty(t('loading'));
+ if(!statusFrames.length)return empty(t('stsEmpty'));
+ const groups=[];
+ for(const s of statusFrames){
+  const prev=groups.at(-1),delta=prev?prev.oldest-s.Time:0;
+  if(!rawFrames&&prev&&prev.Code===s.Code&&prev.Unit===s.Unit&&prev.Target===s.Target&&
+      !prev.Queried&&!s.Queried&&prev.ACKQueued===s.ACKQueued&&delta>=0&&delta<=8000){
+   prev.count++;prev.oldest=s.Time;
+  }else groups.push({...s,oldest:s.Time,count:1});
+ }
+ return groups.map(s=>`<div class="sts-row">
+  <time class="mono">${time(s.Time/1000,true)}</time>
+  <div><button class="flat" data-act="sts-edit" data-id="${s.Code}">${statusName(s)}</button>${s.count>1?'<b class="sts-count">×'+s.count+'</b>':''}
+  <div class="caption">${t('stsTarget')} ${s.Target} · ${t('stsUnit')} ${s.Unit}</div></div>
+  ${s.Queried?chip(t('stsResponse'),'good'):`<span title="${esc(t('stsAckHint'))}">${chip(t(s.ACKQueued?'stsAck':'stsNoAck'),s.ACKQueued?'good':'wait')}</span>`}
+ </div>`).join('');
+}
+function statusQueryBox(){
+ const s=station(statusRadio),q=s?.StatusQuery;
+ if(!q)return '';
+ const label={submitted:'stsSubmitted',queued:'stsAwaiting',answered:'stsAnswered',timeout:'stsTimeout',busy:'stsBusy',rejected:'stsRejected',disconnected:'stsDisconnected',storage_error:'stsStorage'}[q.State];
+ const result=label?time(q.Started/1000,true)+' · '+t(label,q.Code):'';
+ const line=q.Supported?result||t('stsManual'):t('stsUnsupported');
+ const button=q.Supported?`<button class="small primary" data-act="sts-query" data-id="${s.ID}" ${q.RetryAfter?'disabled':''}>${t('stsRequest')}</button>`:'';
+ return `<div class="sts-query"><span role="status">${esc(line)}${q.RetryAfter&&q.Supported?'<small>'+t('stsWait',q.RetryAfter)+'</small>':''}</span>${button}</div>`;
+}
+function statusPanel(){
+ if(!data.stations.length)return '';
+ const codes=new Set([...Object.keys(statusLabels).map(Number),...(statusFrames||[]).map(s=>s.Code)]);
+ const list=Array.from(codes).sort((a,b)=>a-b).map(code=>`<button class="sts-label" data-act="sts-edit" data-id="${code}"><span class="mono">${code}</span><b>${esc(statusLabels[code]||'STATUS '+code)}</b>${icon('right')}</button>`).join('');
+ const chooser=data.stations.length>1?`<div class="body"><select id="sts-radio" aria-label="${t('stsSelect')}">${data.stations.map(s=>`<option value="${s.ID}" ${s.ID===statusRadio?'selected':''}>${esc(s.Callsign)} · ${s.ID}</option>`).join('')}</select></div>`:'';
+ const title=t('stsHistory')+(data.stations.length===1?' · '+data.stations[0].Callsign:'');
+ const toggle='<button class="small" data-act="sts-toggle">'+t(rawFrames?'stsGrouped':'stsRaw')+'</button>';
+ const hint='<p class="sts-note">'+t(rawFrames?'stsAckHint':'stsWindow')+'</p>';
+ return '<div class="grid sts-grid">'+card(title,chooser+statusQueryBox()+statusTimeline()+hint,toggle)+
+  card(t('stsLabels'),'<p class="sts-note">'+t('stsHint')+'</p>'+list,'<button class="small" data-act="sts-edit">'+icon('plus')+t('stsAdd')+'</button>')+'</div>';
+}
+function editStatus(code){
+ const fixed=Number.isInteger(code);
+ const labels=statusLabels;
+ const body=`<label class="field">${t('stsCode')}<input id="sts-code" type="number" min="0" max="255" required ${fixed?'readonly value="'+code+'"':''}></label>
+  <label class="field">${t('stsName')}<input id="sts-name" maxlength="14" autocomplete="off" value="${esc(labels[code]||'')}"></label><p class="hint">${t('stsTip')}</p>`;
+ dialog(t('stsLabels'),body,t('save'),async()=>{
+  const Code=$('#sts-code').valueAsNumber;
+  await call('status-labels','PUT',{Code,Label:$('#sts-name').value.trim(),Previous:labels[Code]||''});
+  return t('stsSaved')
+ });
+ if(!fixed)$('#sts-code').onchange=e=>{$('#sts-name').value=labels[e.target.valueAsNumber]||''};
+ $(fixed?'#sts-name':'#sts-code').focus();
+}
 function radioList(){
  return data.stations.map(s=>`<div class="station">
   <div class="meta"><span class="avatar">${icon('radio')}</span><div><h3>${esc(s.Callsign)}</h3><span class="sub mono">${s.ID}</span></div></div>
@@ -131,6 +191,8 @@ function radioList(){
   <div><div class="caption">${s.Recovering?t('checkingNow'):s.Registered?t('online'):t('notOnline')}</div>${chip('ARS',s.ARS?'good':'')}${chip('TMS',s.TMS?'good':'')}</div>
   <div class="lease"><div class="caption">${t('expires')}</div><time>${s.Expires?time(s.Expires):'—'}</time></div>
   <div class="actions"><button class="small" data-act="radio" data-id="${s.ID}">${t('details')}</button><button class="small" data-act="compose" title="${t('sendTMS')}" aria-label="${t('writeTo')} ${esc(s.Callsign)}" data-id="${s.ID}">${icon('mail')}</button></div>
+  ${s.LastStatus?`<div class="sts-last"><span>${t('stsLast')}</span><b>${statusName(s.LastStatus)}</b><time>${time(s.LastStatus.Time/1000,true)}</time></div>`:''}
+  ${s.LocationSchedule?.Minutes?pollSummary(s.LocationSchedule):''}
  </div>`).join('')||empty(t('noRadios'));
 }
 function dashboard(){
@@ -188,31 +250,47 @@ function render(){
  $('#title').textContent=routes[page][0];
  $('#sync').textContent=t('updatedAt')+' '+time(d.now);
  $('nav').querySelectorAll('a').forEach(a=>a.toggleAttribute('aria-current',a.hash==='#'+page));
+ if(page==='map'){radioMap.render();return}
  if(page==='settings' && $('#settings') && (dirty || Number($('#settings').dataset.rev)===d.revision))return;
  const view={home:dashboard,radios:()=>card(t('allowed'),radioList(),'<span class="muted">'+d.active+' '+t('active')+'</span>'),aprs:subscriptions,messages,events:()=>card(t('sinceStart'),events(),'<span class="muted">'+t('upTo100')+'</span>'),settings};
- $('#content').innerHTML=view[page]();
+ $('#content').innerHTML=view[page]()+(page==='radios'?statusPanel():'');
 }
 function route(){
  const key=location.hash.slice(1);
  const next=Object.hasOwn(routes,key)?key:'home';
  if(dirty && next!==page && !confirm(t('leaveDirty'))){history.replaceState(null,'','#'+page);return}
  if(page!==next){
-  dirty=false;page=next;filter='';cursors=[0];mail=null;
+  if(page==='map')radioMap.reset();
+  dirty=false;page=next;filter='';cursors=[0];mail=null;statusFrames=null;statusLabels={};
   $('#modal').close();$('#content').replaceChildren();window.scrollTo(0,0);
  }
  if(data)render();
  refresh();
 }
-let generation=0;
+let generation=0,queryTimer;
 async function refresh(){
  if(!token || document.hidden)return;
+ clearTimeout(queryTimer);
  const gen=++generation;
  try{
   const [snapshot,box]=await Promise.all([call('overview'),page==='messages'?call('messages?view='+filter+(cursors.at(-1)?'&before='+cursors.at(-1):'')):null]);
   if(gen!==generation||!token)return;
+  if(page==='map'){
+   const samples=snapshot.settings.BlockLocation?{}:await call('tracks');
+   if(gen!==generation||!token||page!=='map')return;
+   radioMap.update(samples);
+  }
+  if(page==='radios'&&snapshot.stations.length){
+   const id=snapshot.stations.find(s=>s.ID===statusRadio)?.ID||snapshot.stations[0].ID;
+   const [frames,labels]=await Promise.all([call('radios/'+id+'/statuses'),call('status-labels')]);
+   if(gen!==generation||!token)return;
+   statusRadio=id;statusFrames=frames;statusLabels=labels;
+   const q=snapshot.stations.find(s=>s.ID===id)?.StatusQuery;
+   if(q?.RetryAfter)queryTimer=setTimeout(tick,['submitted','queued'].includes(q.State)?1000:2000);
+  }
   data=snapshot;mail=box;
   $('#warning').hidden=true;render()
- }catch(e){if(gen===generation && token){$('#warning').textContent=e.message+' '+t('lastData');$('#warning').hidden=false}}
+ }catch(e){if(gen===generation && token){if(page==='map')radioMap.reset();$('#warning').textContent=e.message+' '+t('lastData');$('#warning').hidden=false}}
 }
 function dialog(title,body,ok,run){
  const modal=$('#modal');
@@ -245,13 +323,41 @@ function compose(id){
  $('#text').oninput=e=>$('#length').textContent=e.target.value.length+' / 200';
  $('#text').focus();
 }
+function pollSummary(p){
+ const result=p.Paused?t('gpsPause'):states[p.State]||'';
+ return `<div class="sts-last gps-poll"><span>${t('gpsPoll')}</span><b>${t('gpsPeriod',p.Minutes)}</b><span>${esc(result)} ${p.Received?time(p.Received):''}</span></div>`;
+}
+function pollDetails(s){
+ const p=s.LocationSchedule;
+ if(!p||data.settings.BlockLocation&&!p.Minutes)return '';
+ const next=p.Paused?t('gpsPause'):p.Next>data.now?time(p.Next,true):t('gpsWait');
+ return `<div class="setting"><label>${t('gpsPoll')}</label><button type="button" class="small" data-act="gps-edit" data-id="${s.ID}">${icon('clock')}${p.Minutes?t('gpsPeriod',p.Minutes):t('disabled')}</button></div>`+
+   (p.Minutes?info(t('gpsNext'),esc(next)):'');
+}
+function editPoll(s){
+ const previous=s.LocationSchedule.Minutes,blocked=data.settings.BlockLocation;
+ const body=`<h3>${esc(s.Callsign)} · ${s.ID}</h3>
+  <div class="setting"><label for="gps-enabled">${t('gpsEnable')}</label><input id="gps-enabled" type="checkbox" role="switch" ${previous?'checked':''}></div>
+  <label class="field">${t('gpsInterval')}<input type="number" id="gps-minutes" min="1" max="1440" step="1" required value="${previous||5}"></label>
+  <p class="hint">${t(blocked?'gpsBlockHint':'gpsPollHint')}</p><p class="hint">${t('gpsWarn')}</p>`;
+ dialog(t('gpsPoll'),body,t('save'),async()=>{
+  const Minutes=$('#gps-enabled').checked?$('#gps-minutes').valueAsNumber:0;
+  await call('radios/'+s.ID+'/location-schedule','PUT',{Minutes,Previous:previous});
+  return t('saved');
+ });
+ const sync=()=>{
+  $('#gps-minutes').disabled=blocked||!$('#gps-enabled').checked;
+  $('#action button[type=submit]').disabled=blocked&&$('#gps-enabled').checked;
+ };
+ $('#gps-enabled').onchange=sync;sync();
+}
 function details(id){
  const s=station(id);
  if(!s)return;
  dialog(s.Callsign+' · '+s.ID,info(t('registration'),chip(s.Recovering?t('checkingNow'):s.Registered?t('online'):t('notOnline'),s.Registered?'good':''))+
  info(t('until'),s.Expires?time(s.Expires,true):'—')+info(t('poolIP'),esc(s.IP||'—'))+info(t('rfIP'),esc(s.RFIP||'—'))+info('APRS',esc(s.APRS))+
  info(t('personal'),s.Subscriptions.SELF?t('onFem'):t('offFem'))+info(t('services'),chip('ARS',s.ARS?'good':'')+' '+chip('TMS',s.TMS?'good':''))+
- (s.Location&&!data.settings.BlockLocation?`<div class="setting"><h3>GPS · LRRP</h3><div class="actions"><button type="button" class="small" data-act="fix" data-id="${id}">${t('status')}</button><button type="button" class="small" data-act="query" data-id="${id}" ${s.TMS?'':'disabled'}>${icon('pin')}${t('request')}</button></div></div><div id="fix" class="hint">${t('fixHint')}</div>`:info(t('gpsRequest'),t('disabled'))));
+ (s.Location&&!data.settings.BlockLocation?`<div class="setting"><h3>GPS · LRRP</h3><div class="actions"><button type="button" class="small" data-act="fix" data-id="${id}">${t('status')}</button><button type="button" class="small" data-act="query" data-id="${id}" ${s.TMS?'':'disabled'}>${icon('pin')}${t('request')}</button></div></div><div id="fix" class="hint">${t('fixHint')}</div>`:info(t('gpsRequest'),t('disabled')))+pollDetails(s));
 }
 async function fix(id,show=false){
  const el=$('#fix');if(!el)return;
@@ -288,8 +394,17 @@ document.addEventListener('click',async e=>{
  if(b.dataset.act==='close'){$('#modal').close();return}
  if(!data)return;
  switch(b.dataset.act){
+ case 'sts-toggle':rawFrames=!rawFrames;render();break;
+ case 'sts-query':{
+  const s=station(id);
+  if(!s?.StatusQuery?.Supported||s.StatusQuery.RetryAfter)break;
+  dialog(t('stsRequest'),esc(t('stsConfirm',s.Callsign+' · '+s.ID)),t('request'),async()=>{
+   await call('radios/'+id+'/status-query','POST');
+  });break}
+ case 'sts-edit':editStatus(id);break;
  case 'compose':compose(id);break;
  case 'radio':details(id);break;
+ case 'gps-edit':editPoll(station(id));break;
  case 'fix':case 'point':await fix(id,b.dataset.act==='point');break;
  case 'query':
   dialog(t('gpsAsk',station(id).Callsign),t('gpsWarn'),t('request'),async()=>{
@@ -307,6 +422,11 @@ document.addEventListener('click',async e=>{
  case 'next':if(mail?.more){cursors.push(mail.mail.at(-1).ID);mail=null;render();refresh()}break;
  case 'prev':if(cursors.length>1){cursors.pop();mail=null;render();refresh()}break;
  case 'reset':save(true);break;
+ }
+});
+document.addEventListener('change',e=>{
+ if(e.target.id==='sts-radio'){
+  statusRadio=Number(e.target.value);statusFrames=null;render();refresh();
  }
 });
 document.addEventListener('input',e=>{

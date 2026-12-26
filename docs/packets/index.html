@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Explore decoded P25 Phase 1 packet data on a duplex MMDVM hotspot. Inspect registration, ARS, TMS and LRRP bytes and try selective retry.">
+  <title>P25 packet explorer · P25DataGateway</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="explorer.js"></script>
+</head>
+<body>
+<header><nav aria-label="Project">
+  <a class="brand" href="https://github.com/sinty/P25DataGateway"><svg viewBox="0 0 34 32" width="32" height="32" aria-hidden="true"><path d="M2 17h5l4-11 5 21 5-23 4 13h7" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/></svg>P25DataGateway</a>
+  <a href="https://github.com/sinty/P25DataGateway/blob/gh-pages/architecture.md">Architecture ↗</a>
+  <a href="https://github.com/sinty/P25DataGateway/blob/gh-pages/radio-setup.md">Radio setup ↗</a>
+</nav></header>
+<main>
+  <div class="intro">
+    <div><div class="label">Phase 1 &nbsp; / &nbsp; Conventional data</div>
+      <h1>P25 packet explorer</h1>
+      <p>Pick a packet, then select a field to see what the receiver checks.</p>
+    </div>
+    <a class="jump" href="#retry">Try selective retry ↓</a>
+  </div>
+  <noscript>Enable JavaScript to inspect the synthetic packets. The architecture and setup guides work without JavaScript.</noscript>
+  <div class="layout">
+    <aside><div class="label">Packet examples</div><div id="examples" role="group" aria-label="Packet examples"></div></aside>
+    <article aria-labelledby="name">
+      <div class="title"><h2 id="name"></h2><span id="direction"></span></div>
+      <p id="description"></p>
+      <div id="stats"></div>
+      <h3>Decoded header <small>12 bytes · hex</small></h3>
+      <div id="header" class="fields" role="group" aria-label="Header fields"></div>
+      <div id="detail" aria-live="polite">
+        <div><strong id="field"></strong><code id="bits"></code></div>
+        <p id="meaning"></p>
+      </div>
+      <div id="payload">
+        <h3>Reassembled body <small id="size"></small></h3>
+        <div id="body" class="fields" role="group" aria-label="Body fields"></div>
+      </div>
+      <details>
+        <summary>How does this fit on the air?</summary>
+        <p id="air"></p>
+        <p>Sync and the network identifier precede the coded header. Two status bits follow every 70 information bits. A full modem chunk is 216 bytes. A continuation starts where the previous chunk stopped, even in the middle of a block.</p>
+        <div id="blocks"></div>
+      </details>
+    </article>
+  </div>
+  <section id="retry">
+    <div class="label">Interactive example &nbsp; / &nbsp; Class 2 · Type 0</div>
+    <h2>Which blocks need another pass?</h2>
+    <p>Toggle missing blocks in a separate eight-block confirmed IP packet. Each missing serial clears one bit, starting with the low bit of the first byte.</p>
+    <div class="retry-grid">
+      <div>
+        <div id="serials" role="group" aria-label="Toggle missing blocks"></div>
+        <div class="legend"><span>Received</span><span>Missing</span><button id="reset">Reset example</button></div>
+      </div>
+      <div id="feedback" aria-live="polite">
+        <div class="label">Response bitmap · hex</div>
+        <code id="mask"></code><p id="action"></p>
+      </div>
+    </div>
+    <p class="note">Unused flags stay at 1. This implementation supports up to 32 blocks and two requests within the original timeout. The receiver checks the full packet CRC after repair.</p>
+  </section>
+  <footer><span>Synthetic examples only. All calculations run in this browser.</span>
+  <a href="https://github.com/sinty/MMDVM-Host/blob/data/p25/P25PDU.cpp">Host decoder ↗</a>
+  <a href="https://github.com/sinty/P25DataGateway/blob/main/wire.go">Gateway codecs ↗</a></footer>
+</main>
+</body>
+</html>

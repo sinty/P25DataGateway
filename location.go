@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// Legacy Motorola LRRP, one immediate query per explicit API request.
+// Legacy Motorola LRRP. Each immediate query gets a new correlation token.
 // Keep replies separate from voice positions. No persistence or forwarding.
 const locationPort = 4001
 
@@ -20,12 +20,19 @@ type coordinates struct {
 }
 
 type locationQuery struct {
-	State    string       `json:"state"`
-	Result   uint32       `json:"result,omitempty"`
-	Point    *coordinates `json:"point,omitempty"`
-	Received int64        `json:"received,omitempty"`
-	token    [4]byte
-	started  time.Time
+	State     string       `json:"state"`
+	Result    uint32       `json:"result,omitempty"`
+	Point     *coordinates `json:"point,omitempty"`
+	Received  int64        `json:"received,omitempty"`
+	token     [4]byte
+	started   time.Time
+	scheduled bool
+}
+
+func newLocationQuery(now time.Time, scheduled bool) (*locationQuery, error) {
+	q := &locationQuery{State: "queued", started: now, scheduled: scheduled}
+	_, err := rand.Read(q.token[:])
+	return q, err
 }
 
 func (q *locationQuery) active() bool {
@@ -52,7 +59,7 @@ func (g *gateway) locationAPI(w http.ResponseWriter, r *http.Request, path strin
 	id := uint32(n)
 	g.Lock()
 	defer g.Unlock()
-	if err != nil || g.calls[id] == "" || g.c.LRRP[id] != g.address(id) || g.panel.settings.BlockLocation {
+	if err != nil || !g.locationAllowed(id) || g.panel.settings.BlockLocation {
 		w.WriteHeader(404)
 		return
 	}
@@ -73,12 +80,12 @@ func (g *gateway) locationAPI(w http.ResponseWriter, r *http.Request, path strin
 			w.WriteHeader(409)
 			return
 		}
-		if p.location != nil && now.Sub(p.location.started) < time.Minute {
+		if now.Before(p.nextLocation()) {
 			w.WriteHeader(429)
 			return
 		}
-		q := &locationQuery{State: "queued", started: now}
-		if _, err := rand.Read(q.token[:]); err != nil {
+		q, err := newLocationQuery(now, false)
+		if err != nil {
 			w.WriteHeader(503)
 			return
 		}
@@ -207,5 +214,6 @@ func (g *gateway) locationReport(p *radio, b []byte, now time.Time) {
 		g.finishPending(p)
 	}
 	q.State, q.Result, q.Point, q.Received = state, code, point, now.Unix()
+	g.recordTrack(p.id, q, now)
 	g.event("lrrp", p.id, 0, state)
 }

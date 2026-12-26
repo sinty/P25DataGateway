@@ -29,6 +29,8 @@ const (
 	restore
 	finish
 	ipPool
+	radioStatus // 15, conventional Status Update, independent of delivery status (7)
+	statusQuery // 16, one-shot conventional Status Query
 )
 const rfAlias byte = 4
 const serverIP = 0x0a000002

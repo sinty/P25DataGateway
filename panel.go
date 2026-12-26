@@ -41,7 +41,12 @@ func (g *gateway) applyPreferences(p preferences) {
 	g.panel.settings = p
 	g.c.Echo, g.c.Route, g.c.Welcome = p.Echo, p.Route, p.Welcome
 	if p.BlockLocation {
+		g.tracks = nil
 		for _, r := range g.peers {
+			// Discard the point without resetting the minimum radio interval.
+			if r.location != nil {
+				r.locationCooldown = r.location.started.Add(time.Minute)
+			}
 			r.location = nil
 		}
 	}
@@ -84,6 +89,9 @@ func (g *gateway) record(kind string, id uint32, mid int64, state string) {
 }
 
 type panelStation struct {
+	StatusQuery                                statusQueryView
+	LocationSchedule                           *pollView     `json:",omitempty"`
+	LastStatus                                 *statusRecord `json:",omitempty"`
 	ID                                         uint32
 	Callsign, APRS, IP, RFIP                   string
 	SSID                                       int
@@ -99,7 +107,19 @@ func (g *gateway) overview(w http.ResponseWriter) {
 	active, ready := 0, 0
 	for id, call := range g.calls {
 		s := panelStation{ID: id, Callsign: call, APRS: g.address(id), SSID: g.c.Radios[id], Subscriptions: g.subscribed[id]}
+		s.StatusQuery = g.queryView(id, time.Now())
+		last, err := g.statuses(id, 1)
+		if err != nil {
+			w.WriteHeader(503)
+			return
+		}
+		if len(last) > 0 {
+			s.LastStatus = &last[0]
+		}
 		s.Location = g.c.LRRP[id] == s.APRS
+		if s.Location {
+			s.LocationSchedule = g.pollView(id, time.Now())
+		}
 		if g.pool != nil && g.pool.address[id] != 0 {
 			s.IP = ipv4(g.pool.address[id]).String()
 		}

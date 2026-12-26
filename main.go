@@ -32,6 +32,10 @@ type config struct {
 	RadiosFile                                string
 	WebListen                                 string
 	LRRP                                      map[uint32]string
+	Terminal                                  map[uint32]string
+	TerminalEcho                              bool
+	TerminalAck                               bool
+	TerminalFile, TerminalSHA256              string
 	Echo, Route                               bool
 	APRS                                      aprsConfig
 }
@@ -84,22 +88,27 @@ type message struct {
 }
 type gateway struct {
 	sync.Mutex
-	c          config
-	db         *sql.DB
-	calls      map[uint32]string
-	slots      roster
-	peers      map[uint32]*radio
-	pool       *addressPool
-	connected  bool
-	request    uint32
-	seq        byte
-	host       net.Conn
-	telemetry  chan []byte
-	aprsOut    chan string
-	aprsOnline bool
-	verified   bool
-	subscribed map[uint32]map[string]bool
-	panel      panelState
+	c                config
+	db               *sql.DB
+	calls            map[uint32]string
+	slots            roster
+	peers            map[uint32]*radio
+	pool             *addressPool
+	connected        bool
+	skipFirstRestore bool
+	queryTarget      uint32
+	query            statusQueryState
+	polls            map[uint32]locationPoll
+	tracks           map[uint32]*radioTrack
+	request          uint32
+	seq              byte
+	host             net.Conn
+	telemetry        chan []byte
+	aprsOut          chan string
+	aprsOnline       bool
+	verified         bool
+	subscribed       map[uint32]map[string]bool
+	panel            panelState
 }
 
 func openGateway(c config) (*gateway, error) {
@@ -136,7 +145,13 @@ func openGateway(c config) (*gateway, error) {
  CREATE INDEX IF NOT EXISTS pending ON messages(node,destination,status,id);
  CREATE TABLE IF NOT EXISTS positions(node INTEGER,id INTEGER,lat REAL,lon REAL,expired INTEGER,seen INTEGER,PRIMARY KEY(node,id));
  CREATE TABLE IF NOT EXISTS subscriptions(node INTEGER,id INTEGER,target TEXT, PRIMARY KEY(node,id,target));
+ CREATE TABLE IF NOT EXISTS location_polls(node INTEGER,radio INTEGER,owner TEXT NOT NULL,minutes INTEGER NOT NULL,next_ms INTEGER NOT NULL,PRIMARY KEY(node,radio));
  CREATE TABLE IF NOT EXISTS seen(node INTEGER,stamp TEXT,created INTEGER, PRIMARY KEY(node,stamp));
+ CREATE TABLE IF NOT EXISTS status_labels(node INTEGER, code INTEGER, label TEXT NOT NULL, PRIMARY KEY(node,code));
+ CREATE TABLE IF NOT EXISTS radio_statuses(seq INTEGER PRIMARY KEY, node INTEGER NOT NULL, radio INTEGER NOT NULL,
+   owner TEXT NOT NULL, received INTEGER NOT NULL, code INTEGER NOT NULL, unit INTEGER NOT NULL,
+   target INTEGER NOT NULL, ack INTEGER NOT NULL, queried INTEGER NOT NULL DEFAULT 0);
+ CREATE INDEX IF NOT EXISTS station_history ON radio_statuses(node,radio,owner,seq);
  CREATE TABLE IF NOT EXISTS registrations(node INTEGER,id INTEGER,callsign TEXT,ip INTEGER,expires_ms INTEGER,alias INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(node,id));
  UPDATE messages SET status='uncertain' WHERE status IN ('sending','air_ack','aprs_pending');
  `)
@@ -148,10 +163,27 @@ func openGateway(c config) (*gateway, error) {
 		}
 	}
 	if e == nil {
+		var columns int
+		e = db.QueryRow("SELECT count(*) FROM pragma_table_info('radio_statuses') WHERE name='queried'").Scan(&columns)
+		if e == nil && columns == 0 {
+			_, e = db.Exec("ALTER TABLE radio_statuses ADD COLUMN queried INTEGER NOT NULL DEFAULT 0")
+		}
+	}
+	if e == nil {
+		var columns int
+		e = db.QueryRow("SELECT count(*) FROM pragma_table_info('messages') WHERE name='retry_seq'").Scan(&columns)
+		if e == nil && columns == 0 {
+			_, e = db.Exec("ALTER TABLE messages ADD COLUMN retry_seq INTEGER")
+		}
+	}
+	if e == nil {
 		e = g.loadAPRS()
 	}
 	if e == nil {
 		e = g.initPanel()
+	}
+	if e == nil {
+		e = g.loadLocationPolls()
 	}
 	if e != nil {
 		db.Close()
@@ -211,6 +243,10 @@ func (g *gateway) reload() {
 								g.release(p)
 							}
 							delete(g.calls, id)
+							delete(g.tracks, id)
+							if err := g.savePoll(id, locationPoll{}); err != nil {
+								log.Printf("cannot clear location schedule for %d", id)
+							}
 							g.db.Exec("UPDATE messages SET status='held' WHERE node=? AND destination=? AND status='queued'", g.c.Node, id)
 							log.Printf("identity change for %d, restart after checking mapping", id)
 						}
@@ -234,6 +270,14 @@ func (g *gateway) api(w http.ResponseWriter, r *http.Request) {
 }
 func (g *gateway) authorizedAPI(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1/")
+	if isStatusPath(path) {
+		g.statusAPI(w, r, path)
+		return
+	}
+	if strings.HasSuffix(path, "/location-schedule") {
+		g.locationScheduleAPI(w, r, path)
+		return
+	}
 	if strings.HasSuffix(path, "/location") {
 		g.locationAPI(w, r, path)
 		return
@@ -319,6 +363,21 @@ func (g *gateway) authorizedAPI(w http.ResponseWriter, r *http.Request) {
 					info["expires"] = p.expires.Unix()
 					info["ars"] = p.ars
 					info["tms"] = p.ready
+					if g.terminalAllowed(p) {
+						info["terminalReceived"] = p.terminalReceived
+						if g.c.TerminalEcho || g.c.TerminalAck {
+							info["terminalEcho"] = p.terminalEcho
+							info["terminalRxMS"] = p.terminalRxMS
+							info["terminalTxMS"] = p.terminalTxMS
+							info["terminalClockMS"] = time.Now().UnixMilli()
+							if g.c.TerminalAck {
+								info["terminalBehindLocation"] = p.terminalBehindLocation
+								info["terminalDuringLocationTX"] = p.terminalDuringLocationTX
+								info["terminalExpired"] = p.terminalExpired
+								info["terminalSuperseded"] = p.terminalSuperseded
+							}
+						}
+					}
 					info["ip"] = ipv4(p.ip)
 					info["rfIP"] = ipv4(p.ip)
 					if p.alias {
@@ -450,6 +509,9 @@ func main() {
 		log.Fatal(e)
 	}
 	defer g.db.Close()
+	// Do not consume the host's only RESTORE window while the RTC is
+	// behind the recorded registration. The host reconnects on its own.
+	g.waitForClock(time.Now, time.Sleep)
 	ln, e := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", c.Port))
 	if e != nil {
 		log.Fatal(e)

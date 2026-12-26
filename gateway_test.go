@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/http/httptest"
 	"os"
@@ -46,12 +47,33 @@ func TestRadioID(t *testing.T) {
 	if len(g.peers) > 0 {
 		t.Fatal("unauthorized")
 	}
-	g.handle(frame{op: pos, id: 1000001, data: []byte{0, 0, 1, 128, 0, 1}})
-	var lon float64
-	if g.db.QueryRow("SELECT lon FROM positions").Scan(&lon) != nil || lon >= 0 {
-		t.Fatal("GPS")
+}
+
+func TestEmbeddedGPS(t *testing.T) {
+	g := fixture(t)
+	for _, tc := range []struct {
+		name     string
+		data     []byte
+		lat, lon float64
+	}{
+		{"west", []byte{0x20, 0, 0, 0xcd, 0x4c, 0x3b}, 22.5, -71.3},
+		{"south", []byte{0xe0, 0, 0, 0x50, 0, 0}, -22.5, 112.5},
+		{"southwest", []byte{0xe0, 0, 0, 0xb0, 0, 0}, -22.5, -112.5},
+		{"northeast", []byte{0x20, 0, 0, 0x50, 0, 0}, 22.5, 112.5},
+		{"minimum", []byte{0x80, 0, 0, 0x80, 0, 0}, -90, -180},
+		{"zero", []byte{0, 0, 0, 0, 0, 0}, 0, 0},
+	} {
+		g.handle(frame{op: pos, id: 1000001, data: tc.data})
+		var lat, lon float64
+		if err := g.db.QueryRow("SELECT lat,lon FROM positions WHERE node=? AND id=?", g.c.Node, 1000001).Scan(&lat, &lon); err != nil {
+			t.Fatal(err)
+		}
+		if math.Abs(lat-tc.lat) > 0.00003 || math.Abs(lon-tc.lon) > 0.00003 {
+			t.Errorf("%s: wrong embedded GPS coordinates", tc.name)
+		}
 	}
 }
+
 func TestWire(t *testing.T) {
 	for _, s := range []string{"Привет 📻", strings.Repeat("Щ", 200)} {
 		b := packet(serverIP, 1234, 4007, 50, encodeText(1000001, 28, s))
@@ -207,7 +229,7 @@ func TestSession(t *testing.T) {
 	if len(g.peers) > 0 {
 		t.Fatal("disconnect")
 	}
-	p = &radio{id: 1000002, ip: 0xd0f42421, sid: 2, ars: true, ready: true, expires: time.Now().Add(time.Hour)}
+	p = &radio{id: 1000002, ip: 0xd0f42421, sid: 2, ars: true, ready: true, lastTMS: time.Now(), expires: time.Now().Add(time.Hour)}
 	g.peers[p.id] = p
 	ch := make(chan frame, 1)
 	go func() { f, _ := readFrame(client); ch <- f }()

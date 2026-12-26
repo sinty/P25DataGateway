@@ -42,6 +42,7 @@ func TestLocationDecode(t *testing.T) {
 
 func TestLocationRoundTrip(t *testing.T) {
 	g := fixture(t)
+	g.c.WebListen = "127.0.0.1:18443"
 	const id = 1000001
 	const ip = 0x0a19000a
 	api := func(method string, auth bool, want int) string {
@@ -111,7 +112,7 @@ func TestLocationRoundTrip(t *testing.T) {
 	data[7] ^= 1
 	reply(57, serverIP)
 	data[7] ^= 1
-	if p.location.State != "sent" || p.location.Point != nil {
+	if p.location.State != "sent" || p.location.Point != nil || len(g.tracks) != 0 {
 		t.Fatal("unmatched reply")
 	}
 	fin := receive(func() { reply(57, serverIP) })
@@ -120,6 +121,9 @@ func TestLocationRoundTrip(t *testing.T) {
 	}
 	if !strings.Contains(api("GET", true, 200), "{\"latitude\":45,\"longitude\":90}") {
 		t.Fatal("position")
+	}
+	if g.tracks[id] == nil || len(g.tracks[id].samples) != 1 {
+		t.Fatal("missing matched LRRP point")
 	}
 	if len(g.aprsOut) > 0 || count(g, "1=1") != 0 {
 		t.Fatal("unexpected external message")

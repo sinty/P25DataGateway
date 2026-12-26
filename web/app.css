@@ -74,6 +74,30 @@ main{margin-left:218px;padding:34px clamp(22px,3.8vw,64px) 48px;max-width:1640px
 .station{padding:19px 23px;display:grid;grid-template-columns:1.25fr 1fr 1fr 1fr auto;gap:16px}
 .station+.station,.event+.event,.detail+.detail,.setting+.setting,.mail+.mail{border-top:1px solid #ebefef}
 .station .meta{gap:12px}
+.sts-last{grid-column:1/-1;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:13px;color:var(--muted);border-top:1px dashed var(--line);padding-top:10px}
+.sts-last b{color:var(--pine);overflow-wrap:anywhere}
+.sts-last time{margin-left:auto;font-size:12px}
+.sts-grid{align-items:start}
+.sts-grid .head{flex-wrap:wrap}
+.sts-query{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px 20px;background:#f3f8f6;border-bottom:1px solid var(--line);font-size:13px}
+.sts-query span{flex:1 1 190px;overflow-wrap:anywhere}
+.sts-query .primary{flex-shrink:0}
+.sts-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;padding:13px 20px;gap:14px;border-bottom:1px solid var(--line)}
+.sts-row time,.sts-note{font-size:12px;color:var(--muted)}
+.sts-row .flat{padding:0;min-height:26px;overflow-wrap:anywhere;text-align:left;max-width:100%}
+.sts-row .caption{margin:0}
+.sts-count{display:inline-block;font-size:12px;margin-left:6px;color:var(--muted)}
+.sts-note{padding:14px 20px}
+.sts-label{width:100%;border:0;border-top:1px solid var(--line);border-radius:0;padding:13px 20px;text-align:left}
+.sts-label span{color:var(--pine);background:#edf5f2;min-width:36px;border-radius:6px;text-align:center;padding:4px}
+.sts-label b{overflow-wrap:anywhere}
+.sts-label svg{margin-left:auto;color:var(--muted);width:16px}
+@media(max-width:1050px){.sts-grid.grid{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:560px){
+ .sts-row{grid-template-columns:minmax(0,1fr) auto;gap:4px 8px;padding:12px 15px}
+ .sts-row time{grid-column:1/-1}
+ .sts-note,.sts-label{padding:12px 15px}
+}
 .avatar{display:grid;place-items:center;color:#166756;background:#edf5f2;width:40px;height:40px;border-radius:10px;flex-shrink:0}
 .station h3{font-size:15px}
 .chip{display:inline-flex;align-items:center;gap:6px;vertical-align:middle;border-radius:6px;padding:4px 8px;line-height:1.25;background:#edf1f2;color:#596b70;font-size:12px;font-weight:600;white-space:nowrap}
@@ -117,7 +141,8 @@ input[type=number]{width:82px}
 textarea{resize:vertical;min-height:110px}
 label{font-weight:580}
 .field{display:block;margin-bottom:17px}
-.field select,.field textarea{margin-top:7px}
+.field select,.field textarea,.field input[type=number]{margin-top:7px}
+#gps-minutes{display:block;width:100%}
 dialog{background:white;border:none;padding:0;border-radius:15px;max-width:calc(100vw - 24px);width:480px;box-shadow:0 22px 110px #061e2533;color:var(--ink)}
 dialog::backdrop{background:#0e20286b;backdrop-filter:blur(3px)}
 dialog .error{margin:10px 0;font-size:13px}
@@ -180,4 +205,23 @@ aside .languages{margin: auto 13px 0}
 @media(max-width:365px){
  aside .brand span{display:block;margin-left:0}
  .top h1{font-size:18px}
+}
+.track-card .head{flex-wrap:wrap;gap:12px}
+.track-stage{position:relative;background:#edf4f2}
+#track-canvas{display:block;touch-action:none;width:100%;height:clamp(335px,55vh,700px);cursor:grab}
+#track-canvas:active{cursor:grabbing}
+.track-tools{position:absolute;right:12px;top:12px;display:grid;gap:5px}
+.track-tools button{width:37px;height:37px;padding:0;box-shadow:0 2px 6px #17372e1c;font-size:20px}
+#track-credit,#track-grid,#track-fail{position:absolute;background:#fffffff5;padding:4px 7px;font-size:11px;right:0;bottom:0}
+#track-credit a{color:var(--pine)}
+#track-fail{left:0;right:auto;top:0;bottom:auto}
+#track-selected{position:absolute;bottom:52px;left:10px;padding:7px 10px;color:white;background:var(--ink);border-radius:6px;pointer-events:none;font-size:13px}
+#track-list{align-items:stretch;margin-bottom:16px}
+#track-list button{display:flex;flex-direction:column;align-items:flex-start;gap:4px;text-align:left;overflow-wrap:anywhere;white-space:normal;max-width:100%}
+#track-list span{font-size:12px;font-weight:400}
+@media(max-width:640px){
+ nav a:last-child{grid-column:2}
+ .track-card .head,.track-card .body{padding:14px}
+ #track-list button{flex:1 1 135px}
+ #track-credit{font-size:10px}
 }

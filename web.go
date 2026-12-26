@@ -28,7 +28,7 @@ import (
 	"time"
 )
 
-//go:embed web/index.html web/app.css web/app.js web/locales.js
+//go:embed web/index.html web/app.css web/app.js web/locales.js web/map.js
 var assets embed.FS
 
 func randomKey() (string, error) {
@@ -249,7 +249,7 @@ func (b *panelResponse) Header() http.Header { return b.headers }
 func (b *panelResponse) WriteHeader(n int)   { b.status = n }
 func (p *webPanel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
-	h.Set("Content-Security-Policy", "default-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
+	h.Set("Content-Security-Policy", "default-src 'self'; connect-src 'self'; img-src 'self' data: https://tile.openstreetmap.org; object-src 'none'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
 	h.Set("Cache-Control", "no-store")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("X-Content-Type-Options", "nosniff")
@@ -270,8 +270,8 @@ func (p *webPanel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	if r.Method == "GET" {
 		switch path {
-		case "/", "/app.css", "/app.js", "/locales.js":
-			mime := map[string]string{"/": "text/html", "/app.css": "text/css", "/app.js": "text/javascript", "/locales.js": "text/javascript"}[path]
+		case "/", "/app.css", "/app.js", "/locales.js", "/map.js":
+			mime := map[string]string{"/": "text/html", "/app.css": "text/css", "/app.js": "text/javascript", "/locales.js": "text/javascript", "/map.js": "text/javascript"}[path]
 			if path == "/" {
 				path = "/index.html"
 			}
@@ -317,6 +317,10 @@ func (p *webPanel) route(w http.ResponseWriter, r *http.Request, path string) {
 	switch {
 	case path == "overview" && r.Method == "GET":
 		g.overview(w)
+	case path == "tracks" && r.Method == "GET":
+		g.panelTracks(w)
+	case isStatusPath(path):
+		g.statusAPI(w, r, path)
 	case path == "settings" && r.Method == "PUT":
 		g.saveSettings(w, r)
 	case path == "messages" && r.Method == "GET":
@@ -324,6 +328,7 @@ func (p *webPanel) route(w http.ResponseWriter, r *http.Request, path string) {
 	case strings.HasPrefix(path, "messages/") && r.Method == "DELETE":
 		g.cancelMail(w, path)
 	case path == "messages" && r.Method == "POST",
+		strings.HasPrefix(path, "radios/") && strings.HasSuffix(path, "/location-schedule") && (r.Method == "GET" || r.Method == "PUT"),
 		strings.HasPrefix(path, "radios/") && strings.HasSuffix(path, "/location") && (r.Method == "GET" || r.Method == "POST"),
 		strings.HasPrefix(path, "radios/") && strings.Contains(path, "/subscriptions/") && (r.Method == "PUT" || r.Method == "DELETE"):
 		r.URL.Path = "/api/v1/" + path
